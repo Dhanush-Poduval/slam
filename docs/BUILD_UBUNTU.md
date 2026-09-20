@@ -118,6 +118,16 @@ and `slam_map_check` cannot keep up with a 15 Hz frame stream at all:
 cmake -S . -B build-rel -DCMAKE_CXX_FLAGS="-O2 -DNDEBUG" ...   # same as above
 ```
 
+## Putting it on the rover
+
+The tree above is portable to any x86-64 Ubuntu 24.04 box -- g2o and
+stella_vslam were built without `-march=native` / AVX -- so the rover's
+computer does not repeat the 40 minutes. Tar the prefix as the header of
+`setup_rover.sh` shows, copy it over, and run that script: apt packages, the
+prefix, the RealSense udev rule, `dialout`, a venv with the Rerun viewer,
+the clone and an optimised build, in one go. `run_rover.sh` is then the
+launcher.
+
 ## Running against the sim
 
 Needs a Rerun viewer listening, because `mario` calls
