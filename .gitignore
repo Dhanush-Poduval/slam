@@ -22,3 +22,7 @@ fsm_run.log
 *.mp4
 sim/tools/fsm_drive
 artifacts
+
+# bundle_rover.sh output
+mario-lp/
+mario-lp.tgz

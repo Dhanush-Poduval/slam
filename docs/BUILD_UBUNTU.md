@@ -128,6 +128,13 @@ prefix, the RealSense udev rule, `dialout`, a venv with the Rerun viewer,
 the clone and an optimised build, in one go. `run_rover.sh` is then the
 launcher.
 
+If the rover's computer runs an older Ubuntu than the build box -- the
+LattePanda is on 22.04, whose GCC cannot compile this code and whose glibc
+cannot load a 24.04 build -- `bundle_rover.sh` packs `build-rel/` with every
+library it needs, glibc and the loader included, into a directory that runs
+there unchanged. Copy it next to a checkout and point `run_rover.sh` at it
+with `MARIO_BIN`.
+
 ## Running against the sim
 
 Needs a Rerun viewer listening, because `mario` calls
