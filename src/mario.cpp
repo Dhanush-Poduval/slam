@@ -1025,21 +1025,17 @@ public:
     auto next_log = started;
     bool stopped = false;
     for (;;) {
-      struct tarzan::geodetic_msg geo_msg{};
-      serial::Error err = serial::read_msg<struct tarzan::geodetic_msg>(
-          serial, &geo_msg, tarzan::GEODETIC_MSG_LEN);
+      struct tarzan::base_station_msg wire{};
+      serial::Error err = serial::read_msg<struct tarzan::base_station_msg>(
+          serial, &wire, tarzan::GEODETIC_MSG_LEN);
       if (err != serial::ReadSuccess) {
         spdlog::error("plan: {}", serial::get_error(err));
-        if (err == serial::CrcError)
-          spdlog::error("plan: frame carries crc {:#010x}, computed {:#010x} "
-                        "over {} bytes -- the Nucleo computes its CRC "
-                        "differently",
-                        geo_msg.crc, serial::crc_of(geo_msg),
-                        offsetof(tarzan::geodetic_msg, crc));
         return false;
       }
-      if (tarzan::has_fix(geo_msg.geo_data)) {
-        fix = geo_msg.geo_data;
+      /* Wire fix (deg * 1e9 int64) -> logical fix (degrees). */
+      const struct tarzan::geodetic fix_now = tarzan::from_wire(wire);
+      if (tarzan::has_fix(fix_now)) {
+        fix = fix_now;
         return true;
       }
       /* The last twist written may still be in effect: REPLAN_TIMEOUT hands
@@ -1050,17 +1046,16 @@ public:
       }
       const auto now = std::chrono::steady_clock::now();
       if (now - started > gps_fix_timeout) {
-        spdlog::error("plan: no GPS fix in {} s (Nucleo reports lat {} lon {} "
+        spdlog::error("plan: no GPS fix in {} s (Tarzan reports lat {} lon {} "
                       "head {})",
-                      gps_fix_timeout.count(), geo_msg.geo_data.lat,
-                      geo_msg.geo_data.lon, geo_msg.geo_data.head);
+                      gps_fix_timeout.count(), fix_now.lat, fix_now.lon,
+                      fix_now.head);
         return false;
       }
       if (now >= next_log) {
-        spdlog::warn("plan: waiting for a GPS fix (Nucleo reports lat {} "
+        spdlog::warn("plan: waiting for a GPS fix (Tarzan reports lat {} "
                      "lon {} head {})",
-                     geo_msg.geo_data.lat, geo_msg.geo_data.lon,
-                     geo_msg.geo_data.head);
+                     fix_now.lat, fix_now.lon, fix_now.head);
         next_log = now + std::chrono::seconds(5);
       }
     }

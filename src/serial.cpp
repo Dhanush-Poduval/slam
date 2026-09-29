@@ -233,30 +233,19 @@ int main(int argc, char *argv[]) {
     std::string message = serial::get_error(err);
     std::cout << "info : " << message << std::endl;
 
-    // read data
-    struct tarzan::geodetic_msg geo_msg{};
-    err = serial::read_msg<struct tarzan::geodetic_msg>(
-        nucleo, &geo_msg, tarzan::GEODETIC_MSG_LEN);
-    if (err == serial::CrcError) {
-      /* The decoded frame is still in geo_msg, so the two numbers that
-         disagree can be shown. A firmware that covers a different span
-         fails every frame, and this is where to find that out. */
-      std::cout << "crc mismatch: frame carries 0x" << std::hex << geo_msg.crc
-                << ", computed 0x" << serial::crc_of(geo_msg) << std::dec
-                << " over " << offsetof(tarzan::geodetic_msg, crc)
-                << " bytes -- the Nucleo computes its CRC differently"
-                << std::endl;
-      continue;
-    }
+    // read data: the Tarzan's base_station_msg (deg * 1e9 int64), converted
+    // to a logical fix in degrees.
+    struct tarzan::base_station_msg wire{};
+    err = serial::read_msg<struct tarzan::base_station_msg>(
+        nucleo, &wire, tarzan::GEODETIC_MSG_LEN);
     if (err != serial::ReadSuccess) {
       std::cout << serial::get_error(err) << std::endl;
       continue;
     }
-    std::cout << "lat : " << geo_msg.geo_data.lat
-              << " lon : " << geo_msg.geo_data.lon
-              << " head : " << geo_msg.geo_data.head
-              << (tarzan::has_fix(geo_msg.geo_data) ? "" : "   (NO FIX)")
-              << std::endl;
+    struct tarzan::geodetic fix = tarzan::from_wire(wire);
+    std::cout << "lat : " << fix.lat << " lon : " << fix.lon
+              << " alt : " << fix.alt << " head : " << fix.head
+              << (tarzan::has_fix(fix) ? "" : "   (NO FIX)") << std::endl;
   }
 }
 #endif

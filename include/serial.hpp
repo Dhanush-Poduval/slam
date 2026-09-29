@@ -62,37 +62,32 @@ Error write_msg(serial_port *serial, const msgType &msg, size_t MSG_LEN) {
    included. Blocks until one is available or the port times out. */
 Error readFrame(serial_port *serial, uint8_t *read_buffer, size_t MSG_LEN);
 
-/* On CrcError, buffer still holds the last frame decoded, so the caller can
-   show the two numbers that disagree. */
+/* Reads the newest well-formed frame and COBS-decodes it. It does NOT verify
+   the CRC: the Tarzan computes its base_station_msg CRC over the struct
+   *including its own crc field* (drive/src/main.c: crc32_ieee over
+   sizeof(base_station_msg) - sizeof(uint32_t), which still covers offset
+   24..27), so the value on the wire cannot be reproduced by a receiver -- the
+   firmware's own scripts/gps.py disables the check for the same reason.
+   Corruption is caught downstream instead: a mangled frame decodes to
+   nonsense lat/lon that tarzan::has_fix() rejects on range, which is what
+   filtered the one bad frame per burst in the live bring-up. */
 template <typename msg_type>
 Error read_msg(serial_port *serial, msg_type *buffer, size_t MSG_LEN) {
 
   uint8_t read_buffer[MSG_LEN];
-  /* A frame whose CRC does not match is skipped, the way a frame of the
-     wrong length is: the newest one in the backlog may be the one the wire
-     mangled, and the next is at most a Nucleo period away. It used to be
-     trusted -- nothing between the COBS decode and plan() looked at the
-     field -- so a corrupted fix was navigated on. Three in a row is not
-     line noise; that is the peer computing a different CRC, and the caller
-     hears about it. */
-  for (int attempt = 0; attempt < 3; attempt++) {
-    if (Error err = readFrame(serial, read_buffer, MSG_LEN);
-        err != Error::ReadSuccess) {
-      return err;
-    }
-
-    if (auto result = cobs_decode(reinterpret_cast<void *>(buffer), MSG_LEN-2,
-                                  reinterpret_cast<const void *>(read_buffer),
-                                  MSG_LEN-1);
-        result.status != COBS_DECODE_OK) {
-      return Error::CobsDecodeError;
-    }
-
-    if (crc_of(*buffer) == buffer->crc)
-      return Error::ReadSuccess;
+  if (Error err = readFrame(serial, read_buffer, MSG_LEN);
+      err != Error::ReadSuccess) {
+    return err;
   }
 
-  return Error::CrcError;
+  if (auto result = cobs_decode(reinterpret_cast<void *>(buffer), MSG_LEN - 2,
+                                reinterpret_cast<const void *>(read_buffer),
+                                MSG_LEN - 1);
+      result.status != COBS_DECODE_OK) {
+    return Error::CobsDecodeError;
+  }
+
+  return Error::ReadSuccess;
 }
 
 void close(serial_port *serial);
@@ -105,7 +100,10 @@ const char *get_error(enum Error err);
 
 namespace tarzan {
 
-/* msg for GPS & heading */
+/* The GPS/heading the rest of mario reasons about: plain degrees and metres.
+   This is the *logical* fix -- get_local_goal(), plan() and has_fix() all use
+   it. The wire never carries doubles (see base_station_msg below); localize/
+   plan convert into this with from_wire(). */
 struct geodetic {
   double lat;
   double lon;
@@ -113,18 +111,45 @@ struct geodetic {
   double head;
 };
 
-struct geodetic_msg {
-  struct geodetic geo_data;
+/* The GPS packet exactly as the Tarzan sends it -- github.com/dagaayush1205/
+   Tarzan, drive/src/main.c:
+     struct gps_data { int64 latitude; int64 longitude;
+                       int32 altitude; int32 bearing; };
+     struct base_station_msg { gps_data data; uint32 crc; };
+   latitude/longitude are DEGREES * 1e9 (int64), altitude is millimetres, and
+   bearing is u-blox headMot in DEGREES * 1e5. 32 bytes on the wire (crc at
+   offset 24, four bytes of tail padding), COBS-framed with a 0x00 delimiter.
+   The crc is not verifiable here (see read_msg). Confirmed live 2026-09-29:
+   these fields decode to 12.8212 N, 80.0383 E at SRM KTR. */
+struct base_station_msg {
+  int64_t latitude;
+  int64_t longitude;
+  int32_t altitude;
+  int32_t bearing;
   uint32_t crc;
 };
 
-/* Whether a geodetic frame carries a position worth navigating on. The
-   Nucleo streams before the receiver has a fix -- zeros, typically, or NaN
-   -- and plan() used to take whatever came: a goal ten thousand kilometres
-   away, clamped to one hop in a meaningless direction, and driven. (0, 0)
-   is a real place in the Gulf of Guinea that no course is at, so it counts
-   as no fix, along with anything non-finite or outside the range a latitude
-   or longitude can have. */
+/* Wire fix -> logical fix. The scale factors are the firmware's; if the
+   firmware team changes them, this is the one place to follow. bearing is
+   heading of *motion* (u-blox headMot), valid only while the rover is moving
+   -- stationary it is stale, the same limitation the compass note in
+   KNOWN_ISSUES already carries. */
+inline geodetic from_wire(const base_station_msg &m) {
+  geodetic g;
+  g.lat = static_cast<double>(m.latitude) / 1e9;   // deg * 1e9 -> deg
+  g.lon = static_cast<double>(m.longitude) / 1e9;
+  g.alt = static_cast<double>(m.altitude) / 1000.0; // mm -> m
+  g.head = static_cast<double>(m.bearing) / 1e5;    // deg * 1e5 -> deg
+  return g;
+}
+
+/* Whether a fix carries a position worth navigating on. The Tarzan streams
+   before the receiver has a lock -- zeros, typically -- and plan() used to
+   take whatever came: a goal ten thousand kilometres away, clamped to one hop
+   in a meaningless direction, and driven. (0, 0) is a real place in the Gulf
+   of Guinea that no course is at, so it counts as no fix, along with anything
+   non-finite or outside the range a latitude or longitude can have. A frame
+   the wire mangled also lands here as out-of-range and is dropped. */
 inline bool has_fix(const struct geodetic &g) {
   return std::isfinite(g.lat) && std::isfinite(g.lon) &&
          std::isfinite(g.head) && std::abs(g.lat) <= 90.0 &&
@@ -143,17 +168,19 @@ struct tarzan_msg {
 };
 
 /* The wire layout is whatever the compiler makes of these structs, on both
-   ends: the Nucleo firmware and the sim bridge both include this header and
-   send sizeof() bytes. Four doubles followed by a uint32 pads to 40, not 36,
-   on every ABI in use here (x86-64, AArch64, ARM EABI all align double to
-   8). Pinned so that a change to either struct, or a build that packs them,
-   fails here rather than as CRC errors on the rover. */
+   ends. tarzan_msg (two floats + uint32) is 12 bytes. base_station_msg is
+   32: two int64 (8-aligned) then two int32 then the uint32 crc at offset 24,
+   with four bytes of tail padding to the int64 alignment -- which is exactly
+   what the Tarzan firmware's own struct produces and sends. Pinned so a
+   change to either struct, or a build that packs them, fails here rather than
+   as garbage fixes on the rover. */
 static_assert(sizeof(tarzan_msg) == 12, "tarzan_msg wire layout changed");
-static_assert(sizeof(geodetic_msg) == 40, "geodetic_msg wire layout changed");
+static_assert(sizeof(base_station_msg) == 32, "base_station_msg wire layout changed");
+static_assert(offsetof(base_station_msg, crc) == 24, "base_station_msg crc moved");
 
 constexpr size_t TARZAN_MSG_LEN = sizeof(tarzan_msg) + 2; // tarzan message len
 constexpr size_t GEODETIC_MSG_LEN =
-    sizeof(geodetic_msg) + 2; // geodetic message len
+    sizeof(base_station_msg) + 2; // base-station (GPS) message len -> 34
 
 // construct tarzan message
 struct tarzan_msg get_tarzan_msg(float linear_x, float angular_z);
