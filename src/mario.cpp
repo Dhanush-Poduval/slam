@@ -1252,6 +1252,17 @@ public:
       bool interrupted = false;
       int near_count = 0; // consecutive in-range fixes, to debounce arrival
 
+      /* FSM-style state readout for the log and Rerun: GPS nav has its own
+         phases (no taskflow FSM here), and this surfaces them. */
+      std::string nav_state;
+      auto set_state = [&](const std::string &s) {
+        if (s != nav_state) {
+          nav_state = s;
+          spdlog::info("STATE: {}", s);
+          rec.log("state", rerun::TextLog(s));
+        }
+      };
+
       for (;;) {
         if (!g_running) {
           stop_motors();
@@ -1267,6 +1278,7 @@ public:
           fix = shared.fix;
         }
         if (!have_fix) { // no fix yet -- hold still until the reader has one
+          set_state("WAITING_GPS");
           stop_motors();
           std::this_thread::sleep_for(std::chrono::milliseconds(100));
           continue;
@@ -1283,6 +1295,7 @@ public:
            leg 30 m short. */
         if (dist < arrival_m) {
           if (++near_count >= 3) {
+            set_state("REACHED");
             stop_motors();
             spdlog::info("GPS nav: reached waypoint ({:.1f} m)", dist);
             signal_led(LedColor::GREEN);
@@ -1343,6 +1356,13 @@ public:
           linear = 0.0;
           angular = (obs_l >= obs_r) ? max_angular   // left clearer -> turn left
                                      : -max_angular;  // right clearer -> turn right
+          set_state("AVOID_OBSTACLE");
+        } else if (!have_heading) {
+          set_state("ESTABLISH_HEADING");
+        } else if (std::fabs(herr) > 45.0) {
+          set_state("TURN_TO_BEARING");
+        } else {
+          set_state("DRIVE_TO_WAYPOINT");
         }
 
         const auto now = std::chrono::steady_clock::now();
@@ -1567,6 +1587,12 @@ int main(int argc, char *argv[]) {
   /* In sim the Webots mario_bridge controller owns the PUB socket, so frames
      have to cross a process boundary -- inproc:// cannot reach it. */
   const bool sim_mode = vm["sim"].as<bool>();
+  /* GPS-only navigation does not use SLAM, so in that mode the heavy
+     stella_vslam tracking thread is never started -- the single biggest CPU
+     cost on the LattePanda. The depth cloud is still captured and the mapping
+     thread still scans it for obstacles (that runs before the pose check), so
+     obstacle avoidance survives. */
+  const bool gps_nav = vm["gps_nav"].as<bool>();
   const std::string zmq_endpoint = vm["zmq_endpoint"].as<std::string>();
   if (sim_mode && zmq_endpoint.rfind("inproc://", 0) == 0) {
     spdlog::error("--sim needs an inter-process --zmq_endpoint "
@@ -1793,12 +1819,16 @@ int main(int argc, char *argv[]) {
   std::thread capture_thread;
   if (!sim_mode)
     capture_thread = std::thread(capture_frame, rs_ptr, std::ref(pub));
-  std::thread localize_thread(
-      localize, std::ref(*backend), std::ref(poseState), std::ref(slam_sub),
-      std::ref(rec), realsense_config,
-      std::array<float, 3>{map_params.sensor_offset[0],
-                           map_params.sensor_offset[1],
-                           map_params.sensor_offset[2]});
+  std::thread localize_thread;
+  if (!gps_nav)
+    localize_thread = std::thread(
+        localize, std::ref(*backend), std::ref(poseState), std::ref(slam_sub),
+        std::ref(rec), realsense_config,
+        std::array<float, 3>{map_params.sensor_offset[0],
+                             map_params.sensor_offset[1],
+                             map_params.sensor_offset[2]});
+  else
+    spdlog::info("GPS nav: SLAM tracking thread not started (saves CPU)");
   std::thread mapping_thread(mapping, std::ref(occupancy_map),
                              std::ref(poseState), std::ref(mapping_sub),
                              std::ref(rec), realsense_config, use_lidar);
@@ -1853,14 +1883,14 @@ int main(int argc, char *argv[]) {
 
   /* GPS-only navigation bypasses the SLAM FSM: on open ground where
      stella_vslam cannot track, mario steers straight by GPS instead. */
-  const bool gps_nav = vm["gps_nav"].as<bool>();
   const int mission_ok = gps_nav ? sm.navigate_gps() : sm.run();
 
   /* CLEANUP */
   g_running = false;
   if (capture_thread.joinable())
     capture_thread.join();
-  localize_thread.join();
+  if (localize_thread.joinable())
+    localize_thread.join();
   mapping_thread.join();
 
   delete pid_ctx;
