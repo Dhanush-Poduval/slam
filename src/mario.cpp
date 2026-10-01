@@ -1235,6 +1235,20 @@ public:
       }
     });
 
+    /* A 2D map for Rerun so the navigation is actually visible (SLAM is off in
+       this mode, so there is no occupancy grid). Everything is in metres in a
+       local east/north frame fixed on the first fix: the rover's live position,
+       the track it has driven, the waypoints, and any detected obstacle. */
+    bool have_origin = false;
+    double org_lat = 0, org_lon = 0;
+    std::vector<rerun::Position2D> track;
+    auto to_local = [&](double lat, double lon) -> rerun::Position2D {
+      const double e = DEG2RAD(lon - org_lon) * std::cos(DEG2RAD(org_lat)) *
+                       EARTH_RADIUS;
+      const double n = DEG2RAD(lat - org_lat) * EARTH_RADIUS;
+      return rerun::Position2D{(float)e, (float)n};
+    };
+
     int result = 1;
     while (load_waypoint()) {
       const double goal_lat = current_waypoint.lat;
@@ -1381,6 +1395,40 @@ public:
           rec.log("GPS", rerun::TextLog(std::format(
                              "lat {:.7f} lon {:.7f} dist {:.1f}m bearing {:.0f}",
                              fix.lat, fix.lon, dist, brg)));
+
+          /* 2D map view (metres, east/north from the first fix). */
+          if (!have_origin) {
+            org_lat = fix.lat;
+            org_lon = fix.lon;
+            have_origin = true;
+          }
+          const double rover_e =
+              DEG2RAD(fix.lon - org_lon) * std::cos(DEG2RAD(org_lat)) *
+              EARTH_RADIUS;
+          const double rover_n = DEG2RAD(fix.lat - org_lat) * EARTH_RADIUS;
+          track.push_back(rerun::Position2D{(float)rover_e, (float)rover_n});
+          if (track.size() > 5000)
+            track.erase(track.begin());
+
+          rec.log("map/rover",
+                  rerun::Points2D({rerun::Position2D{(float)rover_e,
+                                                     (float)rover_n}})
+                      .with_radii({0.4f})
+                      .with_colors({rerun::Color(0, 128, 255)}));
+          rec.log("map/track", rerun::LineStrips2D(rerun::LineStrip2D(track)));
+          rec.log("map/waypoint",
+                  rerun::Points2D({to_local(goal_lat, goal_lon)})
+                      .with_radii({(float)arrival_m})
+                      .with_colors({rerun::Color(0, 220, 0)}));
+          if (oc < 1e8 && have_heading) {
+            const double hr = est_head * M_PI / 180.0; // compass -> rad
+            rec.log("map/obstacle",
+                    rerun::Points2D({rerun::Position2D{
+                                        (float)(rover_e + oc * std::sin(hr)),
+                                        (float)(rover_n + oc * std::cos(hr))}})
+                        .with_radii({0.5f})
+                        .with_colors({rerun::Color(230, 0, 0)}));
+          }
         }
 
         tarzan::tarzan_msg msg =
