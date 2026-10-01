@@ -2128,16 +2128,17 @@ int main(int argc, char *argv[]) {
   std::thread capture_thread;
   if (!sim_mode)
     capture_thread = std::thread(capture_frame, rs_ptr, std::ref(pub));
-  std::thread localize_thread;
-  if (!gps_nav)
-    localize_thread = std::thread(
-        localize, std::ref(*backend), std::ref(poseState), std::ref(slam_sub),
-        std::ref(rec), realsense_config,
-        std::array<float, 3>{map_params.sensor_offset[0],
-                             map_params.sensor_offset[1],
-                             map_params.sensor_offset[2]});
-  else
-    spdlog::info("GPS nav: SLAM tracking thread not started (saves CPU)");
+  /* SLAM runs in all modes so its pose and the occupancy grid stay visible in
+     Rerun. In GPS mode it is for visualization only -- navigation uses GPS
+     (sm.gps_mode_), slam_tracking() stays true so a tracking loss never faults
+     the drive, and wait_map_ready() does not block on the map. (This is the
+     heaviest thread on the N4120; if CPU is a problem, that is the knob.) */
+  std::thread localize_thread(
+      localize, std::ref(*backend), std::ref(poseState), std::ref(slam_sub),
+      std::ref(rec), realsense_config,
+      std::array<float, 3>{map_params.sensor_offset[0],
+                           map_params.sensor_offset[1],
+                           map_params.sensor_offset[2]});
   std::thread mapping_thread(mapping, std::ref(occupancy_map),
                              std::ref(poseState), std::ref(mapping_sub),
                              std::ref(rec), realsense_config, use_lidar);
