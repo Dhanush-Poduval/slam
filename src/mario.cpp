@@ -87,6 +87,74 @@ std::atomic<double> g_obs_center{1e9};
 std::atomic<double> g_obs_left{1e9};
 std::atomic<double> g_obs_right{1e9};
 
+/* ---- GPS navigation shared state (FSM-over-GPS) ---------------------------
+   A background reader keeps the newest, glitch-filtered fix, so plan() and
+   traverse() never block on the serial read and the drive command stream stays
+   smooth at 10 Hz. Separate read/write mutexes mean the reader and the drive
+   writes do not contend. */
+struct GpsShared {
+  std::mutex m;
+  struct tarzan::geodetic fix {};
+  bool valid = false;
+};
+GpsShared g_gps;
+
+/* Ground distance / compass bearing, equirectangular (the model the whole
+   stack uses). Free functions so the reader thread and the FSM share them. */
+static double geo_dist_m(double lat1, double lon1, double lat2, double lon2) {
+  const double dLat = (lat2 - lat1) * M_PI / 180.0;
+  const double dLon = (lon2 - lon1) * M_PI / 180.0;
+  const double xe = dLon * std::cos(lat1 * M_PI / 180.0) * EARTH_RADIUS;
+  const double yn = dLat * EARTH_RADIUS;
+  return std::sqrt(xe * xe + yn * yn);
+}
+static double geo_bearing_deg(double lat1, double lon1, double lat2,
+                              double lon2) {
+  const double dLat = (lat2 - lat1) * M_PI / 180.0;
+  const double dLon = (lon2 - lon1) * M_PI / 180.0;
+  const double xe = dLon * std::cos(lat1 * M_PI / 180.0) * EARTH_RADIUS;
+  const double yn = dLat * EARTH_RADIUS;
+  double b = std::atan2(xe, yn) * 180.0 / M_PI;
+  if (b < 0.0)
+    b += 360.0;
+  return b;
+}
+
+/* Reads the Tarzan's GPS continuously, drops glitch fixes (jumps implying
+   faster than the rover can move), and publishes the newest good one to
+   g_gps. Runs for the life of the mission in --gps_nav mode. */
+auto gps_reader(boost::asio::serial_port *serial) -> void {
+  struct tarzan::geodetic last {};
+  bool have_last = false;
+  auto last_t = std::chrono::steady_clock::now();
+  int rejects = 0;
+  while (g_running) {
+    struct tarzan::base_station_msg wire {};
+    if (serial::read_msg<struct tarzan::base_station_msg>(
+            serial, &wire, tarzan::GEODETIC_MSG_LEN) != serial::ReadSuccess)
+      continue;
+    const struct tarzan::geodetic f = tarzan::from_wire(wire);
+    if (!tarzan::has_fix(f))
+      continue;
+    const auto now = std::chrono::steady_clock::now();
+    if (have_last) {
+      const double dt = std::chrono::duration<double>(now - last_t).count();
+      const double jump = geo_dist_m(last.lat, last.lon, f.lat, f.lon);
+      if (jump > 2.0 * dt + 8.0 && rejects < 8) { // glitch
+        rejects++;
+        continue;
+      }
+    }
+    rejects = 0;
+    last = f;
+    last_t = now;
+    have_last = true;
+    std::lock_guard<std::mutex> lk(g_gps.m);
+    g_gps.fix = f;
+    g_gps.valid = true;
+  }
+}
+
 /* How close to a post URC wants the rover to finish. approach() aims to stop
    inside this by a margin (approach_stop_m); this is the hard line it will
    not let a target slip out of the frame beyond. */
@@ -514,6 +582,8 @@ public:
   }
 
   auto wait_map_ready() -> void {
+    if (gps_mode_) // no SLAM map in GPS mode -- nothing to wait for
+      return;
     std::unique_lock<std::mutex> lock(map_sync.mtx);
     map_sync.cv.wait(lock, [] { return map_sync.flag; });
   }
@@ -541,6 +611,8 @@ public:
   }
 
   auto slam_tracking() -> bool {
+    if (gps_mode_) // SLAM is off in GPS mode; never fault to RECOVER_SLAM
+      return true;
     return backend_.status() == slam::Tracking::Tracking;
   }
 
@@ -590,6 +662,13 @@ public:
      brings the local goal in by half for every failure in a row, so a goal
      that landed in a pocket of rocks is retried nearer and nearer. */
   auto recover_plan(int attempt) -> bool {
+    if (gps_mode_) {
+      /* In GPS mode plan() only returns NO_PATH when there is no fix yet;
+         there is no map to recover, so just wait for the reader. */
+      spdlog::warn("plan recovery {} (GPS: waiting for a fix)", attempt);
+      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+      return true;
+    }
     slam::Pose pose;
     const bool boxed_in =
         poseState.get(pose) &&
@@ -671,7 +750,149 @@ public:
     return true;
   }
 
+  /* Drive one leg to current_waypoint by GPS (no SLAM): head for the bearing
+     to the waypoint, estimating heading from the rover's own GPS course, with
+     continuous forward + proportional steering (smooth, no stop-and-turn) and
+     reactive depth obstacle avoidance. Returns REACHED within kGpsArrivalM,
+     REPLAN_TIMEOUT after a long leg (the FSM re-plans and resumes),
+     FAULT_SERIAL on a write failure. */
+  auto traverse_gps() -> TraverseResult {
+    const double max_linear = drive_cmd.linear_x;
+    const double max_angular = drive_cmd.angular_z;
+    const double linear_deadband = 1.2;  // ESCs stall below ~1 m/s
+    const double obstacle_stop_m = 1.6;
+    const double goal_lat = current_waypoint.lat;
+    const double goal_lon = current_waypoint.lon;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::seconds(120);
+    auto last_log = std::chrono::steady_clock::now();
+
+    for (;;) {
+      if (!g_running) {
+        stop_motors();
+        return TraverseResult::FAULT_SERIAL; // treated as abort upstream
+      }
+      if (std::chrono::steady_clock::now() > deadline) {
+        stop_motors();
+        return TraverseResult::REPLAN_TIMEOUT; // FSM re-plans and resumes
+      }
+
+      struct tarzan::geodetic fix;
+      bool have;
+      {
+        std::lock_guard<std::mutex> lk(g_gps.m);
+        have = g_gps.valid;
+        fix = g_gps.fix;
+      }
+      if (!have) {
+        stop_motors();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        continue;
+      }
+
+      const double dist = geo_dist_m(fix.lat, fix.lon, goal_lat, goal_lon);
+      if (dist < kGpsArrivalM) {
+        stop_motors();
+        return TraverseResult::REACHED;
+      }
+      const double brg = geo_bearing_deg(fix.lat, fix.lon, goal_lat, goal_lon);
+
+      /* Heading from GPS course over a clean baseline (persists across legs). */
+      if (!gps_have_ref_) {
+        gps_ref_lat_ = fix.lat;
+        gps_ref_lon_ = fix.lon;
+        gps_have_ref_ = true;
+      } else if (geo_dist_m(gps_ref_lat_, gps_ref_lon_, fix.lat, fix.lon) >
+                 1.5) {
+        gps_est_head_ =
+            geo_bearing_deg(gps_ref_lat_, gps_ref_lon_, fix.lat, fix.lon);
+        gps_have_heading_ = true;
+        gps_ref_lat_ = fix.lat;
+        gps_ref_lon_ = fix.lon;
+      }
+
+      double herr = 0.0;
+      if (gps_have_heading_) {
+        herr = brg - gps_est_head_;
+        while (herr > 180.0)
+          herr -= 360.0;
+        while (herr < -180.0)
+          herr += 360.0;
+      }
+      double linear = std::max(max_linear, linear_deadband);
+      double angular = std::clamp(-(herr / 45.0) * max_angular, -max_angular,
+                                  max_angular);
+
+      /* Reactive obstacle avoidance (depth cloud, no SLAM). */
+      const double oc = g_obs_center.load();
+      if (oc < obstacle_stop_m) {
+        const double ol = g_obs_left.load(), orr = g_obs_right.load();
+        linear = 0.0;
+        angular = (ol >= orr) ? max_angular : -max_angular;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_log > std::chrono::seconds(1)) {
+        last_log = now;
+        spdlog::info("GPS: lat {:.7f} lon {:.7f}  dist {:.1f} m  bearing {:.0f}"
+                     "  course {}  herr {:.0f}  obstacle {}",
+                     fix.lat, fix.lon, dist, brg,
+                     gps_have_heading_ ? std::format("{:.0f}", gps_est_head_)
+                                       : std::string("(est)"),
+                     herr,
+                     oc < 1e8 ? std::format("{:.1f}m", oc) : std::string("clear"));
+        if (!gps_have_origin_) {
+          gps_org_lat_ = fix.lat;
+          gps_org_lon_ = fix.lon;
+          gps_have_origin_ = true;
+        }
+        auto local = [&](double la, double lo) {
+          const double e = (lo - gps_org_lon_) * M_PI / 180.0 *
+                           std::cos(gps_org_lat_ * M_PI / 180.0) * EARTH_RADIUS;
+          const double n = (la - gps_org_lat_) * M_PI / 180.0 * EARTH_RADIUS;
+          return rerun::Position2D{(float)e, (float)n};
+        };
+        const double re = (fix.lon - gps_org_lon_) * M_PI / 180.0 *
+                          std::cos(gps_org_lat_ * M_PI / 180.0) * EARTH_RADIUS;
+        const double rn = (fix.lat - gps_org_lat_) * M_PI / 180.0 * EARTH_RADIUS;
+        gps_track_.push_back(rerun::Position2D{(float)re, (float)rn});
+        if (gps_track_.size() > 5000)
+          gps_track_.erase(gps_track_.begin());
+        rec.log("map/rover",
+                rerun::Points2D({rerun::Position2D{(float)re, (float)rn}})
+                    .with_radii({0.4f})
+                    .with_colors({rerun::Color(0, 128, 255)}));
+        rec.log("map/track", rerun::LineStrips2D(rerun::LineStrip2D(gps_track_)));
+        rec.log("map/waypoint", rerun::Points2D({local(goal_lat, goal_lon)})
+                                    .with_radii({(float)kGpsArrivalM})
+                                    .with_colors({rerun::Color(0, 220, 0)}));
+        if (oc < 1e8 && gps_have_heading_) {
+          const double hr = gps_est_head_ * M_PI / 180.0;
+          rec.log("map/obstacle",
+                  rerun::Points2D({rerun::Position2D{
+                                      (float)(re + oc * std::sin(hr)),
+                                      (float)(rn + oc * std::cos(hr))}})
+                      .with_radii({0.5f})
+                      .with_colors({rerun::Color(230, 0, 0)}));
+        }
+      }
+
+      tarzan::tarzan_msg msg =
+          tarzan::get_tarzan_msg((float)linear, (float)angular);
+      if (serial::write_msg<struct tarzan::tarzan_msg>(
+              serial, msg, tarzan::TARZAN_MSG_LEN) !=
+          serial::Error::WriteSuccess) {
+        stop_motors();
+        return TraverseResult::FAULT_SERIAL;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 10 Hz
+    }
+  }
+
   auto traverse() -> TraverseResult {
+    if (gps_mode_)
+      return traverse_gps();
+
     if (!current_path || current_path->empty()) {
       spdlog::warn("State Machine: Path is empty or invalid");
       return TraverseResult::REACHED;
@@ -1452,6 +1673,30 @@ public:
     return result; // fsm::run convention: 1 = done, 0 = abort
   }
   auto plan() -> PlanResult {
+    /* GPS mode: no OMPL, no SLAM map. Just check we have a fix and whether the
+       current waypoint is already within arrival range (AT_GOAL -> the FSM goes
+       to WAYPOINT_REACHED for a gps leg, or SEARCH for an aruco/object leg);
+       otherwise PATH_FOUND and traverse() drives there by GPS. */
+    if (gps_mode_) {
+      struct tarzan::geodetic fix;
+      bool have;
+      {
+        std::lock_guard<std::mutex> lk(g_gps.m);
+        have = g_gps.valid;
+        fix = g_gps.fix;
+      }
+      if (!have) {
+        spdlog::warn("plan (GPS): no fix yet");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        return PlanResult::NO_PATH; // not a serial fault; RECOVER_PLAN retries
+      }
+      const double dist = geo_dist_m(fix.lat, fix.lon, current_waypoint.lat,
+                                     current_waypoint.lon);
+      if (dist < kGpsArrivalM)
+        return PlanResult::AT_GOAL;
+      return PlanResult::PATH_FOUND;
+    }
+
     slam::Pose pose;
     if (!poseState.get(pose)) {
       spdlog::error("plan: unable to fetch pose");
@@ -1540,6 +1785,21 @@ public:
   float camera_fx = 617.0f;
   float marker_size_m = 0.20f;
   float approach_stop_m = 1.5f;
+  /* FSM-over-GPS: drive the legs by GPS (no SLAM), keeping the FSM's waypoint
+     types, ArUco search/approach and recovery. Set from --gps_nav. */
+  bool gps_mode_ = false;
+  static constexpr double kGpsArrivalM = 2.0; // URC scores within 2 m
+  /* Persistent GPS-nav state (across legs): the course-over-ground heading
+     estimate and the Rerun map's origin + track. Heading is the rover's real
+     physical heading, continuous over the whole mission, so it is not reset
+     per waypoint. */
+  bool gps_have_ref_ = false;
+  double gps_ref_lat_ = 0, gps_ref_lon_ = 0;
+  bool gps_have_heading_ = false;
+  double gps_est_head_ = 0;
+  bool gps_have_origin_ = false;
+  double gps_org_lat_ = 0, gps_org_lon_ = 0;
+  std::vector<rerun::Position2D> gps_track_;
 
   /* Retry counts and search deadlines are fsm::run()'s bookkeeping now; this
      only tracks the current state so aborts can name where they happened. */
@@ -1807,6 +2067,7 @@ int main(int argc, char *argv[]) {
                   *backend, color_sub, rec, detector);
   sm.marker_size_m = vm["marker_size"].as<float>();
   sm.approach_stop_m = vm["approach_stop"].as<float>();
+  sm.gps_mode_ = gps_nav; // FSM-over-GPS: drive legs by GPS, keep search/approach
   try {
     sm.camera_fx = YAML::LoadFile(vm["slam_config"].as<std::string>())["Camera"]["fx"]
                        .as<float>();
@@ -1880,6 +2141,12 @@ int main(int argc, char *argv[]) {
   std::thread mapping_thread(mapping, std::ref(occupancy_map),
                              std::ref(poseState), std::ref(mapping_sub),
                              std::ref(rec), realsense_config, use_lidar);
+  /* GPS reader: in GPS mode the FSM's plan()/traverse() steer by GPS, fed by
+     this background, glitch-filtered reader so the serial read never stalls the
+     drive loop. */
+  std::thread gps_thread;
+  if (gps_nav)
+    gps_thread = std::thread(gps_reader, serial);
 
   /* PARSE GNSS WAYPOINTS */
   {
@@ -1931,7 +2198,10 @@ int main(int argc, char *argv[]) {
 
   /* GPS-only navigation bypasses the SLAM FSM: on open ground where
      stella_vslam cannot track, mario steers straight by GPS instead. */
-  const int mission_ok = gps_nav ? sm.navigate_gps() : sm.run();
+  /* Always the FSM now; GPS mode just swaps its driving (plan/traverse) to GPS
+     via sm.gps_mode_, keeping the waypoint types, ArUco search/approach and the
+     recovery states. */
+  const int mission_ok = sm.run();
 
   /* CLEANUP */
   g_running = false;
@@ -1940,6 +2210,8 @@ int main(int argc, char *argv[]) {
   if (localize_thread.joinable())
     localize_thread.join();
   mapping_thread.join();
+  if (gps_thread.joinable())
+    gps_thread.join();
 
   delete pid_ctx;
   delete detector;
