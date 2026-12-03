@@ -20,7 +20,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$(realpath -m "${1:-$REPO_DIR/mario-lp}")"
 BUILD="${BUILD:-$REPO_DIR/build-rel}"
 RERUN_VENV="${RERUN_VENV:-$HOME/venv}"
-BINS="mario serial_test slam_test fsm_test serial_frame_test nav_test mapping_test planner_test"
+BINS="mario serial_test slam_test fsm_test serial_frame_test nav_test mapping_test planner_test rs_nav_view"
 
 [[ -x "$BUILD/mario" ]] || { echo "!! $BUILD/mario not built" >&2; exit 1; }
 RERUN_BIN="$(find "$RERUN_VENV/lib" -path '*rerun_cli/rerun' -type f 2>/dev/null | head -1)"

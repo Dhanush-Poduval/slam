@@ -206,6 +206,13 @@ target_include_directories(slam_map_check PRIVATE include)
 target_link_libraries(slam_map_check PRIVATE slam_stella nav_map nav_planner
                                              utils cppzmq)
 
+# rs_nav_view -- a live D435i folded into the real OccupancyMap and logged to
+# Rerun, the rover held at the origin: the bench check that camera -> map ->
+# viewer works with nothing else up. Not a ctest test: it needs the camera.
+add_executable(rs_nav_view ${CMAKE_SOURCE_DIR}/tools/rs_nav_view.cpp)
+target_include_directories(rs_nav_view PRIVATE include)
+target_link_libraries(rs_nav_view PRIVATE nav_map utils Boost::program_options)
+
 add_executable(mario ${CMAKE_SOURCE_DIR}/src/mario.cpp)
 
 target_include_directories(mario PRIVATE yasmin slam_backend slam_stella serial
