@@ -1,3 +1,256 @@
+# Onto the rover: the real GPS packet, and GPS-driven legs — 2026-09-20 to 2026-10-01
+
+Branch `mario/tarzan-gps-protocol`, ten commits since the depth-camera log
+(`87e93ce..34cf747`), nothing pushed. This is the stretch where mario left
+the sim and ran on the LattePanda against the real Tarzan.
+
+## Getting mario onto the LattePanda (2026-09-20)
+
+The rover's computer is Ubuntu 22.04: GCC 11 (no `<format>`) and glibc 2.35,
+which will not load anything built on 24.04. Upgrading it was off the table.
+
+- `bundle_rover.sh` packs `build-rel/` with the whole shared-library closure
+  of every binary (glibc, libstdc++ and the loader too) and `bin/<name>`
+  launchers that run each one through that loader. The self-check confirms
+  nothing comes from the host. The Rerun viewer comes along from the
+  `rerun-sdk` wheel. First use: 137 MB compressed, every test suite passed
+  on the LattePanda, and mario booted stella_vslam up to "no camera".
+- `setup_rover.sh` is the other route, a fresh 24.04 box to a built and
+  tested mario in one go. `docs/BUILD_UBUNTU.md` says where it fits.
+- Three hardening fixes for the field: `plan()` waits up to 30 s for a real
+  fix (`has_fix()`) instead of navigating on the zeros the Nucleo sends
+  before lock; the geodetic CRC is checked; the RealSense warm-up gives
+  each frame 5 s instead of waiting forever. All three are under Fixed in
+  `KNOWN_ISSUES.md`.
+
+## GPS never worked on hardware, and why (2026-09-29)
+
+mario expected a `geodetic_msg` of four doubles plus a crc (40 bytes, 42 on
+the wire). The Tarzan firmware (`dagaayush1205/Tarzan`, `drive/src/main.c`)
+actually sends `base_station_msg`: int64 lat/lon in deg x 1e9, int32
+altitude in mm, int32 bearing in deg x 1e5, uint32 crc. That's 32 bytes, 34
+on the wire after COBS. The reader never matched a single frame.
+
+`serial.hpp` now carries the wire struct and `from_wire()` converts it to
+the `geodetic` the planner uses, with `GEODETIC_MSG_LEN = 34`. The CRC check
+from 09-20 had to come out again: the firmware computes its crc over its
+own crc field, so it can't be verified (the team's `gps.py` skips it too).
+`has_fix()`'s range check is now what drops a mangled frame. Verified live
+on the LattePanda: **12.8212 N, 80.0383 E at SRM KTR.** `serial_frame_test`
+covers `from_wire`, `has_fix` and the pty decode.
+
+A day of bench tooling went into this, all untracked in the repo root:
+`gps_probe.py`, `nucleo_listen.py`, `print_gps.{py,cpp}`, `cobs.{c,h}`,
+`fake_nucleo.py`, `send_drive.cpp`, `wheel_test.py` and the
+`*cap.sh` / `wheelrun*.sh` / `test1_*.sh` capture and drive scripts.
+
+## Driving by GPS where SLAM cannot track (2026-10-01)
+
+On open ground outdoors stella_vslam would not hold tracking, so the legs
+are driven by GPS now. The rest of the mission still runs as before. Five
+commits, each building on the last:
+
+1. **`navigate_gps` (`--gps_nav`), a standalone loop.** A background
+   `gps_reader` keeps the newest fix so the 10 Hz command stream never stalls
+   (that stall was the earlier burst-and-stop motion). The rover drives
+   forward continuously with proportional steering, not stop-and-turn.
+   - **Glitch filter.** The module jumps by tens of metres. One jump near the
+     goal ended a leg about 30 m short. A fix implying more than
+     `2 m/s * dt + 8 m` of travel is dropped, with a resync after 8 rejects
+     in a row. Arrival needs three in-range fixes in a row.
+   - **Depth obstacle stop without SLAM.** The raw depth cloud is scanned in
+     the camera frame for the nearest return in left, centre and right
+     wedges, before the pose check, so it works while SLAM is lost. If the
+     centre is within 1.6 m the rover stops and turns toward the clearer
+     side. The bands depend on the camera mount and are untuned.
+2. **State logging** (`WAITING_GPS`, `ESTABLISH_HEADING`, `TURN_TO_BEARING`,
+   `DRIVE_TO_WAYPOINT`, `AVOID_OBSTACLE`, `REACHED`) goes to the log and to
+   Rerun. At this point SLAM was skipped in `--gps_nav` to save CPU.
+3. **A 2D Rerun map** at 1 Hz in east/north metres from the first fix:
+   `map/rover`, `map/track`, `map/waypoint` (with the 2 m ring) and
+   `map/obstacle`.
+4. **FSM-over-GPS.** `--gps_nav` now runs the real FSM with
+   `sm.gps_mode_` set instead of the standalone loop, so the waypoint types,
+   ArUco search/approach and the recovery states are back. Only the driving
+   changes:
+   - `wait_map_ready()` returns at once.
+   - `slam_tracking()` is always true, so RECOVER_SLAM never fires.
+   - `plan()` answers `AT_GOAL` within 2 m and `PATH_FOUND` otherwise, with
+     no A*.
+   - `traverse()` hands off to `traverse_gps()`. That steers on the bearing,
+     takes heading from the GPS course (kept across legs), uses a 1.2 m/s
+     linear floor because the ESCs stall below about 1 m/s, and has a 120 s
+     leg deadline that becomes `REPLAN_TIMEOUT`.
+   - `recover_plan` just waits for a fix.
+5. **SLAM back on in `--gps_nav`, for Rerun only.** The pose and occupancy
+   grid stay visible, but navigation stays on GPS and a tracking loss never
+   faults the drive. This costs CPU: SLAM is the heaviest thread on the N4120.
+
+## Where it stands
+
+| | |
+|---|---|
+| Tarzan GPS packet | decoded live on the rover |
+| `serial_frame_test` | covers wire decode, `has_fix`, pty framing |
+| `--gps_nav` legs | driven on the rover; glitch filter and debounce came out of those runs |
+| Bundle on the LattePanda | `mario-lp/`, built from **`ef4f7b1`**, so it lacks `34cf747` (SLAM kept on for Rerun). Rebuild before the next field run |
+| Depth obstacle bands, 1.6 m stop | untuned on the real mount |
+| Full mission with ArUco on hardware | not yet run |
+
+Loose ends, listed under Open in `KNOWN_ISSUES.md`:
+- the `--gps_nav` help text still says obstacle avoidance needs the SLAM map;
+- GPS-course heading is only as good as the fix and is unknown until the
+  rover has moved;
+- whether the N4120 can carry SLAM alongside GPS driving is unmeasured.
+
+## Direction from here: AirSLAM on a Jetson Orin Nano
+
+We're dropping stella_vslam for AirSLAM, and the compute is moving from the
+LattePanda (N4120) to a Jetson Orin Nano. stella_vslam's ORB features would not
+hold tracking outdoors, which is why `--gps_nav` exists. AirSLAM's learned
+point-and-line features are the bet against that, and it needs the Orin's
+GPU and TensorRT. The backend seam and an adapter that builds have been in
+since 2026-08-23. `docs/AIRSLAM_INTEGRATION.md` lists what still stands
+between them and a run, with a status note for the Orin.
+
+A teammate is bringing up AirSLAM itself on the Orin. On the mario side
+that leaves the backend seam and adapter, and porting mario to the Orin.
+
+This changes the deploy story:
+- The Orin is **aarch64**. The x86-64 dependency prefix, `setup_rover.sh`
+  and the `mario-lp` bundle don't carry over. The stack gets rebuilt
+  natively on the Orin under JetPack.
+- JetPack 6 is Ubuntu 22.04, and ROS noetic does not ship for 22.04. So
+  patching ROS out of AirSLAM (step 3 of the integration doc) is no longer
+  optional.
+- `--gps_nav` stays as the fallback while AirSLAM comes up.
+
+## Folding in the senior's `slam` repo (2026-12-03)
+
+[Dhanush-Poduval/slam](https://github.com/Dhanush-Poduval/slam) is upstream
+`fc1d179` (March) plus one commit, `96b4bcf`. The decision was to bring its
+changes into this branch and leave this system as it is. His `mario.cpp`
+does not compile (it still has the old upstream syntax errors), so that
+was never a candidate to build on. His changes, one by one:
+
+| His change | Here |
+|---|---|
+| OMPL bounds centred on the origin | already better: `syncBounds()` takes the map's live extent on every plan |
+| filters run on the transformed cloud | already: `integrate()` transforms, then filters |
+| skip non-finite points | already: `dropNullReturns()` also drops the (0,0,0) no-returns |
+| add the layer if missing | already: the constructor creates it |
+| mean height per cell | **kept ours on purpose**: the point furthest from the ground in each frame, then smoothed across frames. A mean dilutes a small rock or a hole into flat ground. |
+| `flann`, `fmt` in the dev shell | **taken** into `flake.nix`, without his hardcoded `/nix/store` FLANN path |
+| live RealSense -> Rerun `nav_test` | **taken, and extended**: `tools/rs_nav_view.cpp` |
+
+`rs_nav_view` opens the D435i exactly as mario does and folds every frame
+into the real `OccupancyMap`, using the rover config's mount, with the rover
+held at the origin. It logs the raw cloud (base frame), the grid
+(`GridMap/*`) and the colour image to Rerun. His test only drew the raw
+cloud and never ran any navigation code, so it could not show a fault in
+ours; this one can. On the laptop: steady **30 fps at 640x480, 5-13 ms per
+`integrate()`**, clean exit. The full build is clean and ctest passes 5/5.
+It's added to `bundle_rover.sh`.
+
+```
+rerun --port 9876
+./build-rel/rs_nav_view --gridmap_config config/gridmap_rover.yaml
+```
+
+### Bench session on the laptop camera (2026-12-03, afternoon)
+
+The whole stack now runs on the laptop with the D435i and `fake_nucleo.py`
+standing in for the Tarzan: SLAM, map, A*, the FSM and its recovery
+states, and drive commands out over the fake serial port. That run, and
+`rs_nav_view` snapshots, turned up:
+
+- **SLAM tracked on the wrong calibration.** `stellaconf.yaml`'s
+  intrinsics belong to another D435i: fx 617.2 against this unit's 604.6,
+  and cy 12 px apart. stella kept losing tracking within 5 s, so the map
+  never got a pose. `StellaBackend` now takes the connected camera's
+  factory calibration (fx/fy/cx/cy/size, plus distortion when it is
+  OpenCV's model) and patches it into the YAML in memory, scaling
+  `focal_x_baseline` with fx. The sim keeps its YAML as is.
+- **The grid lagged in Rerun.** The full ~40k-cell grid went out every
+  frame at 30 Hz into a viewer that keeps all history. It is drawn at
+  5 Hz now, in `mario` and `rs_nav_view`; the map still integrates every
+  frame.
+- **Not a bug: a handheld camera pointed at the ceiling maps as one big
+  obstacle.** The map assumes the rover's mount: level, `sensor.offset.z`
+  above the floor, looking forward. `rs_nav_view --sensor_height` sets the
+  height for a camera on a desk. The `--snapshot` option writes the colour
+  image, depth and a top-down `grid.png`, and the per-second report gives
+  base-frame percentiles and the measured ground plane.
+- **Nix's librealsense can't stream depth on this kernel (7.0).** nixpkgs
+  builds it on V4L2, and realsense-viewer showed "Stereo Module" errors
+  with no depth. `flake.nix` now builds `packages.librealsense` and
+  `packages.realsense-viewer` on RSUSB, as `~/mario-deps` and the rover do.
+  The dev shell uses that build.
+
+### The map: full circle, levelled, and a ground plane that holds (2026-12-03, later)
+
+- **`rs_nav_view --imu` (default on).** It reads the D435i's own
+  gyro/accelerometer through a Mahony complementary filter. Heading lets
+  a camera turned on the spot map all the way round, instead of
+  redrawing one wedge facing +x. Gravity gives roll and pitch, which go
+  into the sensor mount so the cloud is levelled before the passthrough
+  box and the ground estimate see it. Position stays at the origin.
+  Verified live: gravity read (0.29, -9.69, -2.20) m/s^2 at 13 deg nose
+  down, heading tracked the full circle, 30 fps throughout.
+- **The ground plane was the mean of every point under
+  `ground_max_height`.** With the camera off its configured height, or a
+  table top in the window, that mean is a height no surface has, and the
+  real floor then reads as a ditch. It is now the lowest bin of a 5 cm
+  histogram holding a real share of the candidates, averaged within a
+  bin of its peak. `mapping_test` 9: floor at -0.40 with a 2x2 m table at
+  +0.15 and stray low points. New -0.400 m; old -0.263 m, with open floor
+  failing to map free.
+- **And it was re-measured from scratch every frame.** When the floor
+  left the view it jumped (-1.00 to +0.25 m between seconds on the bench)
+  and the whole map flipped with it. It now follows the per-frame
+  estimate by at most 1 cm per integrate (~0.3 m/s), jumping only on the
+  first frame. Frames with fewer than 50 points at the ground hold it.
+- **Freezes were the Nix build.** With Nix's defaults it ran 16 jobs on
+  16 cores. `nix-daemon` is now capped at 2 jobs x 6 cores, nice 19, idle
+  I/O, `CPUQuota=400%`, `MemoryHigh=6G`. Rerun gets JPEG frames, a
+  cloud thinned to every 8th point, and `--memory-limit 2GB`.
+
+A bench check that means something: camera on something steady about
+0.6 m up, level, floor in view, turned slowly once round (a swivel
+chair), with `--sensor_height` set. Waving it by hand moves it as well
+as turning it, and the IMU has no position, so every view lands as if
+taken from the centre and the map smears.
+
+### The IMU in mario itself, and telemetry (2026-12-03, evening)
+
+- **mario's map was one wedge whenever SLAM was not tracking.** SLAM leaves
+  its last pose standing when it loses tracking, and `mapping()` painted
+  every new view into that frozen heading. The D435i's IMU is now shared
+  through `include/imu.hpp` (filter, sensor start-up, heading/tilt split),
+  used by `rs_nav_view` and mario. With `--imu_heading` (default on, real
+  camera), the map's heading carries on from SLAM's last one by however
+  far the gyro has turned. Before SLAM has any pose, it builds at the
+  origin on the gyro, but the FSM still waits for a SLAM pose before
+  leaving BOOT. Position only ever comes from SLAM. `--imu_level` (off by
+  default) levels the cloud by gravity for bench and handheld use; on the
+  rover, heights stay relative to the ground the rover stands on. A 45 s
+  bench run filled the map all round, with the heading from SLAM in 62 of
+  63 telemetry reports and the IMU for the rest.
+- **`--telemetry_ms` (default 500).** One block every half-second, in the
+  log and in Rerun as `telemetry`: FSM state, the drive twist last written
+  to the Tarzan (every write now goes through `drive_write()`), commands
+  sent and whether the write held, SLAM status and pose, GPS, distance and
+  bearing to the waypoint, depth obstacles left/centre/right, the map's
+  ground plane and where its heading comes from. In the bench run the
+  fake Tarzan received 978 drive frames, all with a good CRC.
+
+Not done: building under Nix. This laptop has none, so the `flake.nix`
+change is untested. His repo was built against `~/mario-deps` instead
+(FLANN path overridden, plus an `hdf5` link shim), and his `nav_test`
+streamed fine too.
+
+---
+
 # The D435i mission: recovery states, a real approach, a clean exit — 2026-09-12
 
 Same branch, nothing pushed. Two passes' worth: the 2026-09-11 changes had

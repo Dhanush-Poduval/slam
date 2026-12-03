@@ -49,7 +49,70 @@ gap. Outdoors in daylight, on low-texture ground, expect to need it.
 `signal_led()` prints. The Nucleo protocol for the light has not been
 defined, and URC scores the light.
 
+### 6. GPS-nav obstacle bands are untuned
+
+`--gps_nav` stops and turns when the centre depth wedge has a return
+within 1.6 m. The wedges and the height band are in the camera frame and
+depend on how the D435i is mounted. They were set by eye and have not been
+checked on the real mast. The 1.2 m/s linear floor (the ESCs stall below
+about 1 m/s) also limits how close the rover can creep up to anything.
+
+### 7. GPS-nav heading comes from the GPS course
+
+`traverse_gps()` has no compass. It estimates heading from the rover's own
+track, so heading is unknown until the rover has moved, and it is only as
+good as the fix. The glitch filter (drop jumps over `2 m/s * dt + 8 m`,
+resync after 8) and the three-fix arrival debounce cover the worst of it.
+The Tarzan's `bearing` field is decoded but not used yet.
+
+### 8. `--gps_nav` help text is stale
+
+It still says "open ground only, since obstacle avoidance needs the
+SLAM-built map". Since `b43374c` there is depth-based obstacle stopping
+that does not need SLAM.
+
+### 9. SLAM load in `--gps_nav` is unmeasured
+
+`34cf747` keeps stella_vslam running in GPS mode for the Rerun pose and grid.
+It is the heaviest thread on the N4120. Whether it starves the 10 Hz drive
+loop has not been measured, and the bundle on the rover (`mario-lp/`, built
+from `ef4f7b1`) does not have this change yet.
+
+### 10. The D435i can refuse 640x480 @ 30 after an unclean kill
+
+After a process streaming 1280x720 was killed mid-stream, every request
+for 640x480 Z16 @ 30 (mario's default) failed with "Failed to resolve the
+request", even though the camera lists that mode. 1280x720, 848x480 and
+640x480 @ 15/60 still worked, and streaming one of those once cleared it.
+The firmware (5.17.3.10) is newer than librealsense 2.56.3 recommends
+(5.16.0.1). If mario fails at startup with that message: run
+`rs_nav_view --fps 15 --seconds 3` once, or replug the camera.
+
+### 11. The map drops the camera's roll and pitch
+
+*Partly addressed 2026-12-03:* `--imu_level` levels the cloud by the
+D435i's gravity estimate, which is right for a bench or handheld camera.
+It is off by default because on a uniform slope it would make the slope
+ahead read as rising ground. The rover still wants SLAM's full rotation.
+
+`mapping()` builds `T_world_base` from x, y, z and yaw only; `slam::Pose`
+carries nothing else. On a rover on flat ground that is right. On a slope,
+or with the camera tilted by hand on the bench, the cloud is folded in as
+if level: ground ahead reads as rising or falling, and the obstacle
+thresholds (+/-0.25 m) misfire. Carrying SLAM's full rotation into the
+map, and estimating the ground as a plane rather than a height, would fix
+both.
+
 ## Fixed
+
+### GPS never decoded on hardware: mario read the wrong packet
+
+mario expected four doubles plus a crc (42 bytes on the wire). The Tarzan
+sends `base_station_msg`: int64 lat/lon in deg x 1e9, int32 alt in mm, int32
+bearing in deg x 1e5, uint32 crc, 34 bytes on the wire. `serial.hpp` carries
+the wire struct and `from_wire()`, and `GEODETIC_MSG_LEN` is 34. It decoded
+live on the LattePanda (12.8212 N, 80.0383 E). Covered by
+`test/serial_frame_test.cpp`.
 
 ### `mario` waited forever for a RealSense that enumerated but never delivered
 
@@ -75,6 +138,11 @@ that sends nothing, or frames that do not decode, is still the immediate
 fault it was. `test/serial_frame_test.cpp` covers the predicate.
 
 ### The geodetic CRC was never checked
+
+> **Superseded 2026-09-29 (`1a7af28`):** the check below no longer runs. The
+> real Tarzan packet's crc covers its own crc field and can't be verified,
+> so `has_fix()`'s range check is what drops a mangled frame now. The
+> history is kept as written.
 
 `read_msg()` COBS-decoded the frame and returned it; nothing between the
 wire and `plan()` looked at the `crc` field, so a frame mangled in transit

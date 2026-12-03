@@ -1,5 +1,27 @@
 # Swapping stella_vslam for AirSLAM
 
+> **Status, 2026-12-03.** AirSLAM is the chosen backend and the target is now
+> a **Jetson Orin Nano** (aarch64, JetPack 6, Ubuntu 22.04), not the LattePanda.
+> A teammate owns bringing up AirSLAM itself on the Orin; the mario side
+> is the seam and adapter here (`include/slam/backend.hpp`,
+> `AirSlamBackend`). Against the list below:
+> - **Step 1 (timestamps) is done.** `capture_frame` publishes seconds; see
+>   `KNOWN_ISSUES.md`.
+> - **Steps 2-6 are still open.**
+> - **ROS noetic has no 22.04 build,** so making `RosPublisher` optional (§2)
+>   is now required, not merely preferred.
+> - **Toolchain versions don't match.** JetPack ships its own CUDA and
+>   TensorRT, which differ from the CUDA 12.1 / TensorRT 8.6.1.6 that
+>   upstream pins. Expect to rebuild the engines on the Orin.
+> - **The Nano is the tightest Orin.** It has 8 GB (or 4 GB) of memory
+>   shared between CPU and GPU, and AirSLAM's TensorRT engines, the occupancy
+>   mapping, PCL and the RealSense all draw from it. It also has no hardware
+>   video encoder, so recording camera video costs CPU. Measure AirSLAM's
+>   frame rate standalone on the Nano (step 4) before committing to 30 fps,
+>   and run it in the max power mode (`nvpmodel`, plus `jetson_clocks`).
+> - **Line references are out of date.** The backend is constructed at
+>   `src/mario.cpp:1931` now, not `:795`.
+
 Notes from wiring `slam::AirSlamBackend` against
 [jayin-shresth/AirSlam-RealSense](https://github.com/jayin-shresth/AirSlam-RealSense).
 The adapter is written and builds; what follows is what still stands between
