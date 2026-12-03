@@ -7,6 +7,21 @@ project(
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Inside `nix develop` (which sets IN_NIX_SHELL), every dependency comes from
+# the flake. Outside NixOS, cmake still searches the host's /usr: on an
+# Ubuntu box with libflann-dev it found /usr/lib/cmake/flann, which added
+# /usr/include -- Ubuntu's fmt 9 headers -- ahead of Nix's, and nav_map then
+# failed to link against Nix's fmt. Ignoring /usr alone was not enough: on
+# a merged-/usr system the same file is reachable as /lib/cmake/flann. So
+# under Nix, cmake's built-in system prefixes are not searched at all; the
+# flake's setup hooks already put every dependency on CMAKE_PREFIX_PATH.
+# Cmake variables, so they live here and not in the shell's environment.
+# The ~/mario-deps build is untouched.
+if(DEFINED ENV{IN_NIX_SHELL})
+  set(CMAKE_FIND_USE_CMAKE_SYSTEM_PATH FALSE)
+  set(CMAKE_IGNORE_PREFIX_PATH / /usr /usr/local)
+endif()
 set(CMAKE_BUILD_TYPE Debug)
 
 if(CMAKE_EXPORT_COMPILE_COMMANDS)

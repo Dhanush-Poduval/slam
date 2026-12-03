@@ -643,6 +643,20 @@ auto mapping(nav::OccupancyMap &occupancy_map,
   }
 }
 
+/* The ArUco dictionary URC tags use, as the cv::Ptr detectMarkers() takes.
+   OpenCV 4.7 moved ArUco into objdetect and made getPredefinedDictionary()
+   return a Dictionary by value; before that it returned the Ptr. The flake
+   ships the newer OpenCV, ~/mario-deps and the rover the older, and the
+   code has to build on both. */
+static auto aruco_dictionary() -> cv::Ptr<cv::aruco::Dictionary> {
+#if CV_VERSION_MAJOR > 4 || (CV_VERSION_MAJOR == 4 && CV_VERSION_MINOR >= 7)
+  return cv::makePtr<cv::aruco::Dictionary>(
+      cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50));
+#else
+  return cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50);
+#endif
+}
+
 /* The newest complete message on a SUB socket, discarding everything queued
    behind it. The search and approach loops read the camera only while they
    run, so by the time a waypoint is reached the socket holds every frame
@@ -1297,7 +1311,7 @@ public:
     if (frame.empty())
       return false;
 
-    auto dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50);
+    const auto dict = aruco_dictionary();
     std::vector<int> ids;
     std::vector<std::vector<cv::Point2f>> corners;
     cv::aruco::detectMarkers(frame, dict, corners, ids);
@@ -1348,7 +1362,7 @@ public:
       float bbox_min_y = 0.0f, bbox_max_y = 0.0f;
 
       if (current_waypoint.type == WaypointType::GPS_ARUCO) {
-        auto dict = cv::aruco::getPredefinedDictionary(cv::aruco::DICT_4X4_50);
+        const auto dict = aruco_dictionary();
         std::vector<int> ids;
         std::vector<std::vector<cv::Point2f>> corners;
         cv::aruco::detectMarkers(frame, dict, corners, ids);
