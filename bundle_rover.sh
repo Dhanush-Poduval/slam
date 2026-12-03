@@ -16,6 +16,18 @@
 # tracked: copy it by hand), config/ and run_rover.sh; point run_rover.sh at
 # the bundle with MARIO_BIN=<out-dir>/bin/mario.
 set -euo pipefail
+
+# The dependency prefix has to be on the library path for ldd to resolve
+# g2o, stella_vslam and the rest. Run without env.sh sourced, ldd reported
+# them "not found", the closure below skipped those lines, and a bundle went
+# out whose mario could not start (libg2o_solver_csparse missing).
+if [[ -f "$HOME/mario-deps/env.sh" && ":${LD_LIBRARY_PATH:-}:" != *"/mario-deps/prefix/lib"* ]]; then
+  # env.sh appends to variables that may be unset; it is not written for -u.
+  set +u
+  # shellcheck disable=SC1091
+  source "$HOME/mario-deps/env.sh"
+  set -u
+fi
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$(realpath -m "${1:-$REPO_DIR/mario-lp}")"
 BUILD="${BUILD:-$REPO_DIR/build-rel}"
@@ -30,11 +42,21 @@ rm -rf "$OUT"
 mkdir -p "$OUT"/{bin,libexec,lib}
 for b in $BINS; do cp "$BUILD/$b" "$OUT/libexec/"; done
 # The camera enumerator, if librealsense's tools were built into the prefix.
-if command -v rs-enumerate-devices >/dev/null; then
-  cp "$(command -v rs-enumerate-devices)" "$OUT/libexec/"
+# Looked for in ~/mario-deps too: run without env.sh sourced, PATH does not
+# reach it, and the bundle used to go out silently without it -- leaving the
+# rover no way to list its camera.
+RS_ENUM="$(command -v rs-enumerate-devices || true)"
+[[ -n "$RS_ENUM" ]] || RS_ENUM="$HOME/mario-deps/prefix/bin/rs-enumerate-devices"
+if [[ -x "$RS_ENUM" ]]; then
+  cp "$RS_ENUM" "$OUT/libexec/"
+else
+  echo "!! rs-enumerate-devices not found: the bundle will have no camera lister" >&2
 fi
 
 echo ">> collecting the shared-library closure"
+missing=$(for e in "$OUT"/libexec/*; do ldd "$e" | sed "s|^|$(basename "$e"): |"; done | grep 'not found' || true)
+[[ -z "$missing" ]] || { echo "!! unresolved libraries -- the bundle would not start:" >&2
+                         echo "$missing" >&2; exit 1; }
 for e in "$OUT"/libexec/*; do ldd "$e"; done \
   | awk '$3 ~ /^\// { print $3 }' | sort -u \
   | while read -r lib; do cp -L "$lib" "$OUT/lib/"; done
@@ -80,6 +102,21 @@ Built from $(git -C "$REPO_DIR" rev-parse --short HEAD) on $(lsb_release -ds 2>/
 README
 
 echo ">> self-check: every library must come from inside the bundle"
+# Every binary resolves completely through the bundled loader...
+for e in "$OUT"/libexec/*; do
+  if (cd "$OUT" && lib/ld-linux-x86-64.so.2 --library-path lib --list "libexec/$(basename "$e")" 2>&1) \
+       | grep -q 'not found\|error while loading'; then
+    echo "!! $(basename "$e") has libraries missing from the bundle" >&2; exit 1
+  fi
+done
+# ...and mario really starts with nothing from this machine's environment, as
+# on the rover. A count of outside libraries alone passed a mario that could
+# not load at all: no libraries were loaded, so none were outside.
+# (mario --help exits 1 by design, so look for the help text, not the code.)
+help_out=$(env -i "$OUT/bin/mario" --help 2>&1 || true)
+grep -q 'Allowed Options' <<<"$help_out" ||
+  { echo "!! bin/mario does not start from the bundle:" >&2
+    echo "$help_out" | head -3 >&2; exit 1; }
 outside=$(cd "$OUT" && LD_DEBUG=libs lib/ld-linux-x86-64.so.2 --library-path lib libexec/mario --help 2>&1 \
   | awk '/calling init:/ { print $NF }' | grep -vc '^lib/' || true)
 [[ "$outside" == 0 ]] || { echo "!! $outside libraries resolved outside the bundle" >&2; exit 1; }
