@@ -183,6 +183,26 @@
             '';
           };
 
+        # librealsense on its libusb (RSUSB) backend instead of nixpkgs' kernel
+        # V4L2 one. On recent kernels (7.0 on the bench laptop) the D435i's
+        # stereo module fails through V4L2 -- no depth, "Stereo Module"
+        # errors in realsense-viewer -- while RSUSB talks to the camera
+        # directly and works. It is also what ~/mario-deps and the rover use,
+        # so the dev shell and the field build stream the same way. Needs
+        # the 99-realsense-libusb.rules udev rule.
+        packages.librealsense = pkgs.librealsense.overrideAttrs (old: {
+          cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DFORCE_RSUSB_BACKEND=ON" ];
+        });
+
+        # realsense-viewer on the same backend. Outside NixOS it needs an
+        # OpenGL driver from the host: run it through nixGL, e.g.
+        #   nix run --impure github:nix-community/nixGL#nixGLIntel -- \
+        #     $(nix build .#realsense-viewer --print-out-paths)/bin/realsense-viewer
+        packages.realsense-viewer =
+          (pkgs.librealsense.override { enableGUI = true; }).overrideAttrs (old: {
+            cmakeFlags = (old.cmakeFlags or [ ]) ++ [ "-DFORCE_RSUSB_BACKEND=ON" ];
+          });
+
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [ cmake pkg-config ];
           buildInputs = with pkgs; [
@@ -200,7 +220,13 @@
 	    packages.grid_map_core
 	    yaml-cpp
 	    pcl
-	    librealsense
+	    packages.librealsense
+	    # PCL's FindFLANN looks for flann through pkg-config, and spdlog's
+	    # headers want fmt; neither reaches the shell through pcl/spdlog
+	    # alone. Listing them here puts them on PKG_CONFIG_PATH and
+	    # CMAKE_PREFIX_PATH, so CMakeLists.txt needs no /nix/store path.
+	    flann
+	    fmt
           ];
         };
 
