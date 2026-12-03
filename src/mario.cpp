@@ -1,4 +1,5 @@
 #include <array>
+#include <algorithm>
 #include <atomic>
 #include <boost/asio.hpp>
 #include <boost/program_options.hpp>
@@ -120,9 +121,30 @@ Telemetry g_tele;
 /* Every drive command goes through here, so the telemetry shows exactly
    what reached the serial port -- the Tarzan turns this twist into wheel
    speeds. Same signature and result as serial::write_msg. */
+/* Hard ceiling on every drive command, set from --max_motor (0.5): |linear|
+   in m/s and |angular| in rad/s. Applied here, where every write to the
+   Tarzan passes, so no controller, recovery or GPS-nav path can exceed it. */
+std::atomic<float> g_max_motor{0.5f};
+
 serial::Error drive_write(boost::asio::serial_port *s,
-                          const struct tarzan::tarzan_msg &msg,
+                          const struct tarzan::tarzan_msg &requested,
                           size_t len) {
+  struct tarzan::tarzan_msg msg = requested;
+  const float cap = g_max_motor.load();
+  const float lin = std::clamp(requested.cmd.linear_x, -cap, cap);
+  const float ang = std::clamp(requested.cmd.angular_z, -cap, cap);
+  if (lin != requested.cmd.linear_x || ang != requested.cmd.angular_z) {
+    /* Rebuilt rather than edited: the crc covers the twist. */
+    msg = tarzan::get_tarzan_msg(lin, ang);
+    static auto last_warn = std::chrono::steady_clock::time_point{};
+    if (std::chrono::steady_clock::now() - last_warn > std::chrono::seconds(2)) {
+      spdlog::warn("drive: clipped linear {:+.2f} -> {:+.2f} m/s, angular "
+                   "{:+.2f} -> {:+.2f} rad/s (--max_motor {:.2f})",
+                   requested.cmd.linear_x, lin, requested.cmd.angular_z, ang,
+                   cap);
+      last_warn = std::chrono::steady_clock::now();
+    }
+  }
   const serial::Error err =
       serial::write_msg<struct tarzan::tarzan_msg>(s, msg, len);
   std::lock_guard<std::mutex> lk(g_tele.m);
@@ -2010,6 +2032,10 @@ int main(int argc, char *argv[]) {
       "accelerometer before mapping. For a camera held by hand or stood on "
       "a bench; leave off on the rover, where heights should be relative "
       "to the ground the rover stands on.")(
+      "max_motor", po::value<float>()->default_value(0.5f),
+      "hard limit on every drive command sent to the Tarzan: |linear| m/s "
+      "and |angular| rad/s are clipped to this, whatever --linear, "
+      "--angular or any controller asks for.")(
       "telemetry_ms", po::value<int>()->default_value(500),
       "print a telemetry block this often, ms: FSM state, the drive command "
       "sent to the Tarzan, SLAM status and pose, GPS, distance and bearing "
@@ -2056,6 +2082,9 @@ int main(int argc, char *argv[]) {
      thread still scans it for obstacles (that runs before the pose check), so
      obstacle avoidance survives. */
   const bool gps_nav = vm["gps_nav"].as<bool>();
+  g_max_motor.store(std::abs(vm["max_motor"].as<float>()));
+  spdlog::info("Drive commands limited to +/-{:.2f} (m/s, rad/s)",
+               g_max_motor.load());
   const std::string zmq_endpoint = vm["zmq_endpoint"].as<std::string>();
   if (sim_mode && zmq_endpoint.rfind("inproc://", 0) == 0) {
     spdlog::error("--sim needs an inter-process --zmq_endpoint "
