@@ -78,6 +78,9 @@ struct mapReadySignal {
 std::atomic<bool> g_running{true};
 constexpr int kRecvTimeoutMs = 500;
 
+/* How often the occupancy grid is drawn in Rerun: 5 Hz. See mapping(). */
+constexpr auto kGridLogInterval = std::chrono::milliseconds(200);
+
 /* Nearest obstacle ahead, metres, in three lateral wedges (1e9 = clear). The
    mapping thread fills these from the raw depth cloud in the camera frame,
    before it needs a SLAM pose -- so GPS navigation gets obstacle avoidance even
@@ -393,6 +396,7 @@ auto mapping(nav::OccupancyMap &occupancy_map,
   }
 
   Eigen::Affine3d T_world_base = Eigen::Affine3d::Identity();
+  auto last_grid_log = std::chrono::steady_clock::time_point{};
 
   while (g_running) {
 
@@ -478,7 +482,15 @@ auto mapping(nav::OccupancyMap &occupancy_map,
        passthrough limits in the base frame, between the two. */
     occupancy_map.integrate(cloud, T_world_base.matrix(),
                             T_base_sensor.matrix());
-    occupancy_map.log(rec);
+    /* The grid is ~40k cells, sent as points. Every frame at 30 Hz is over a
+       million points a second into a viewer that keeps all of history, and
+       it falls behind until what it shows is seconds old. The map itself
+       still takes every frame; only the picture is throttled. */
+    if (std::chrono::steady_clock::now() - last_grid_log >=
+        kGridLogInterval) {
+      occupancy_map.log(rec);
+      last_grid_log = std::chrono::steady_clock::now();
+    }
 
     /* Only the first grid is a milestone -- the FSM waits on it once before
        leaving BOOT. Signalling every iteration would be harmless but taking
