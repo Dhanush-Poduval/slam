@@ -70,7 +70,6 @@ struct rs_handler *setupRealsense(struct rs_config &config) {
       }
     }
   }
-
   return handle;
 }
 
@@ -140,7 +139,8 @@ void yasmin_to_spdlog(yasmin::LogLevel level, const char *file,
 //                    struct slam::RGBDFrame *frameRaw, int64_t frame_nr) {
 //
 //   rec.log_static("realsense",
-//                  rerun::ViewCoordinates::RIGHT_HAND_Z_UP); // set z as up axis
+//                  rerun::ViewCoordinates::RIGHT_HAND_Z_UP); // set z as up
+//                  axis
 //
 //   // set color to depth transform in rerun
 //   rerun::components::Translation3D translation(
@@ -185,10 +185,12 @@ void yasmin_to_spdlog(yasmin::LogLevel level, const char *file,
 //   rec.set_time_sequence("frame_nr", frame_nr);
 // }
 
-double normalize_angle(double angle){
-	while (angle > M_PI) angle -= 2.0 * M_PI; 
-	while (angle < -M_PI) angle += 2.0 * M_PI; 
-	return angle;
+double normalize_angle(double angle) {
+  while (angle > M_PI)
+    angle -= 2.0 * M_PI;
+  while (angle < -M_PI)
+    angle += 2.0 * M_PI;
+  return angle;
 }
 } // namespace utils
 

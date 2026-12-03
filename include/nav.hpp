@@ -6,6 +6,7 @@
 #include <cmath>
 #include <grid_map_core/GridMap.hpp>
 #include <grid_map_core/TypeDefs.hpp>
+#include <map>
 #include <ompl/base/ProblemDefinition.h>
 #include <ompl/base/ScopedState.h>
 #include <ompl/base/SpaceInformation.h>
@@ -16,7 +17,8 @@
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
 #include <rerun.hpp>
-
+#include <string>
+#include <vector>
 namespace ob = ompl::base;
 namespace og = ompl::geometric;
 
@@ -59,7 +61,8 @@ void processGridMapCells(navContext *ctx,
 
 void log_gridmap(navContext *ctx, const rerun::RecordingStream &rec);
 
-ob::PathPtr get_path(nav::navContext *ctx, ob::ScopedState<>& start, ob::ScopedState<>& goal);
+ob::PathPtr get_path(nav::navContext *ctx, ob::ScopedState<> &start,
+                     ob::ScopedState<> &goal);
 
 class ValidityChecker : public ob::StateValidityChecker {
 public:

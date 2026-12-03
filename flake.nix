@@ -182,9 +182,9 @@
               cmake .. -DCMAKE_INSTALL_PREFIX=$out
             '';
           };
-
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = with pkgs; [ cmake pkg-config ];
+
           buildInputs = with pkgs; [
             packages.yasmin
             onnxruntime
@@ -194,15 +194,19 @@
             packages.cobs-c
             packages.stella_vslam
             packages.cppzmq
-	    packages.libzmq
-	    spdlog
-	    packages.ompl
-	    packages.grid_map_core
-	    yaml-cpp
-	    pcl
-	    librealsense
+            packages.libzmq
+            spdlog
+            fmt
+            flann
+            packages.ompl
+            packages.grid_map_core
+            yaml-cpp
+            pcl
+            librealsense
           ];
         };
+
+
 
       });
 }
