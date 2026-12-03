@@ -90,6 +90,46 @@ std::atomic<double> g_obs_center{1e9};
 std::atomic<double> g_obs_left{1e9};
 std::atomic<double> g_obs_right{1e9};
 
+/* What --telemetry_ms prints: the newest of everything the FSM decides and
+   sends, gathered where it happens so one printer thread can show it all
+   together. Behind one mutex -- it is touched a few times a second. */
+struct Telemetry {
+  std::mutex m;
+  const char *state = "BOOT";
+  float cmd_linear = 0.0f;  // m/s, last twist written to the Tarzan
+  float cmd_angular = 0.0f; // rad/s
+  uint64_t cmds_sent = 0;
+  bool cmd_ok = true;       // did that write succeed
+  struct tarzan::geodetic fix {};
+  bool fix_valid = false;
+  double wp_lat = 0.0, wp_lon = 0.0;
+  int wp_type = -1;
+  bool wp_valid = false;
+};
+Telemetry g_tele;
+
+/* Every drive command goes through here, so the telemetry shows exactly
+   what reached the serial port -- the Tarzan turns this twist into wheel
+   speeds. Same signature and result as serial::write_msg. */
+serial::Error drive_write(boost::asio::serial_port *s,
+                          const struct tarzan::tarzan_msg &msg,
+                          size_t len) {
+  const serial::Error err =
+      serial::write_msg<struct tarzan::tarzan_msg>(s, msg, len);
+  std::lock_guard<std::mutex> lk(g_tele.m);
+  g_tele.cmd_linear = msg.cmd.linear_x;
+  g_tele.cmd_angular = msg.cmd.angular_z;
+  g_tele.cmds_sent++;
+  g_tele.cmd_ok = err == serial::Error::WriteSuccess;
+  return err;
+}
+
+void tele_fix(const struct tarzan::geodetic &f) {
+  std::lock_guard<std::mutex> lk(g_tele.m);
+  g_tele.fix = f;
+  g_tele.fix_valid = true;
+}
+
 /* ---- GPS navigation shared state (FSM-over-GPS) ---------------------------
    A background reader keeps the newest, glitch-filtered fix, so plan() and
    traverse() never block on the serial read and the drive command stream stays
@@ -152,6 +192,7 @@ auto gps_reader(boost::asio::serial_port *serial) -> void {
     last = f;
     last_t = now;
     have_last = true;
+    tele_fix(f);
     std::lock_guard<std::mutex> lk(g_gps.m);
     g_gps.fix = f;
     g_gps.valid = true;
@@ -591,6 +632,8 @@ public:
       spdlog::info(
           std::format("State: {} -> {}", state_name(from), state_name(to)));
     current_state = to;
+    std::lock_guard<std::mutex> lk(g_tele.m);
+    g_tele.state = state_name(to);
   }
 
   auto wait_map_ready() -> void {
@@ -605,6 +648,13 @@ public:
       return false;
     current_waypoint = waypoints.front();
     waypoints.pop();
+    {
+      std::lock_guard<std::mutex> lk(g_tele.m);
+      g_tele.wp_lat = current_waypoint.lat;
+      g_tele.wp_lon = current_waypoint.lon;
+      g_tele.wp_type = static_cast<int>(current_waypoint.type);
+      g_tele.wp_valid = true;
+    }
     spdlog::info(std::format("Waypoint: lat={} lon={} type={}",
                              current_waypoint.lat, current_waypoint.lon,
                              (int)current_waypoint.type));
@@ -617,7 +667,7 @@ public:
   auto search_scan_step() -> bool {
     tarzan::tarzan_msg msg =
         tarzan::get_tarzan_msg(0.0, drive_cmd.angular_z * 0.3);
-    return serial::write_msg<struct tarzan::tarzan_msg>(
+    return drive_write(
                serial, msg, tarzan::TARZAN_MSG_LEN) ==
            serial::Error::WriteSuccess;
   }
@@ -648,7 +698,7 @@ public:
   auto slam_recover_step() -> bool {
     tarzan::tarzan_msg msg =
         tarzan::get_tarzan_msg(0.0f, (float)(drive_cmd.angular_z * 0.25));
-    return serial::write_msg<struct tarzan::tarzan_msg>(
+    return drive_write(
                serial, msg, tarzan::TARZAN_MSG_LEN) ==
            serial::Error::WriteSuccess;
   }
@@ -701,7 +751,7 @@ public:
     while (std::chrono::steady_clock::now() < turn_until) {
       tarzan::tarzan_msg msg =
           tarzan::get_tarzan_msg(0.0f, (float)(drive_cmd.angular_z * 0.5));
-      if (serial::write_msg<struct tarzan::tarzan_msg>(
+      if (drive_write(
               serial, msg, tarzan::TARZAN_MSG_LEN) !=
           serial::Error::WriteSuccess)
         return false;
@@ -717,7 +767,7 @@ public:
 
   auto stop_motors() -> void {
     tarzan::tarzan_msg msg = tarzan::get_tarzan_msg(0.0, 0.0);
-    serial::write_msg<struct tarzan::tarzan_msg>(serial, msg,
+    drive_write(serial, msg,
                                                  tarzan::TARZAN_MSG_LEN);
   }
 
@@ -741,7 +791,7 @@ public:
         std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
     while (std::chrono::steady_clock::now() < reverse_until) {
       tarzan::tarzan_msg msg = tarzan::get_tarzan_msg(-0.25f, 0.0f);
-      if (serial::write_msg<struct tarzan::tarzan_msg>(
+      if (drive_write(
               serial, msg, tarzan::TARZAN_MSG_LEN) !=
           serial::Error::WriteSuccess)
         return false;
@@ -752,7 +802,7 @@ public:
     while (std::chrono::steady_clock::now() < turn_until) {
       tarzan::tarzan_msg msg =
           tarzan::get_tarzan_msg(0.0f, (float)(drive_cmd.angular_z * 0.6));
-      if (serial::write_msg<struct tarzan::tarzan_msg>(
+      if (drive_write(
               serial, msg, tarzan::TARZAN_MSG_LEN) !=
           serial::Error::WriteSuccess)
         return false;
@@ -891,7 +941,7 @@ public:
 
       tarzan::tarzan_msg msg =
           tarzan::get_tarzan_msg((float)linear, (float)angular);
-      if (serial::write_msg<struct tarzan::tarzan_msg>(
+      if (drive_write(
               serial, msg, tarzan::TARZAN_MSG_LEN) !=
           serial::Error::WriteSuccess) {
         stop_motors();
@@ -1092,7 +1142,7 @@ public:
 
       tarzan::tarzan_msg msg =
           tarzan::get_tarzan_msg((float)linear_x, (float)angular_z);
-      serial::Error err = serial::write_msg<struct tarzan::tarzan_msg>(
+      serial::Error err = drive_write(
           serial, msg, tarzan::TARZAN_MSG_LEN);
       if (err != serial::Error::WriteSuccess)
         return TraverseResult::FAULT_SERIAL;
@@ -1303,7 +1353,7 @@ public:
 
       tarzan::tarzan_msg msg =
           tarzan::get_tarzan_msg(drive_cmd.linear_x * 0.5, angular_z);
-      serial::Error err = serial::write_msg<struct tarzan::tarzan_msg>(
+      serial::Error err = drive_write(
           serial, msg, tarzan::TARZAN_MSG_LEN);
       if (err != serial::Error::WriteSuccess)
         return ApproachResult::FAULT_SERIAL;
@@ -1340,6 +1390,7 @@ public:
       const struct tarzan::geodetic fix_now = tarzan::from_wire(wire);
       if (tarzan::has_fix(fix_now)) {
         fix = fix_now;
+        tele_fix(fix_now);
         spdlog::info("GPS: lat {:.7f} lon {:.7f} alt {:.1f} head {:.1f}",
                      fix_now.lat, fix_now.lon, fix_now.alt, fix_now.head);
         rec.log("GPS", rerun::TextLog(std::format(
@@ -1666,7 +1717,7 @@ public:
 
         tarzan::tarzan_msg msg =
             tarzan::get_tarzan_msg((float)linear, (float)angular);
-        serial::write_msg<struct tarzan::tarzan_msg>(serial, msg,
+        drive_write(serial, msg,
                                                      tarzan::TARZAN_MSG_LEN);
         std::this_thread::sleep_for(std::chrono::milliseconds(100)); // 10 Hz
       }
@@ -1872,6 +1923,11 @@ int main(int argc, char *argv[]) {
       "board carries 0.336). approach() ranges the tag from it.")(
       "approach_stop", po::value<float>()->default_value(1.5f),
       "how far from an ArUco post to stop, metres. URC scores inside 2.0.")(
+      "telemetry_ms", po::value<int>()->default_value(500),
+      "print a telemetry block this often, ms: FSM state, the drive command "
+      "sent to the Tarzan, SLAM status and pose, GPS, distance and bearing "
+      "to the waypoint, depth obstacles and the map's ground plane. Also "
+      "logged to Rerun as 'telemetry'. 0 turns it off.")(
       "gps_nav", po::bool_switch(),
       "steer by GPS alone (no SLAM): head for each waypoint's bearing and stop "
       "within 2 m. Use outdoors where stella_vslam cannot hold tracking; open "
@@ -2200,6 +2256,91 @@ int main(int argc, char *argv[]) {
   if (gps_nav)
     gps_thread = std::thread(gps_reader, serial);
 
+  /* TELEMETRY: one block every --telemetry_ms with everything at once. */
+  std::thread telemetry_thread;
+  if (const int every_ms = vm["telemetry_ms"].as<int>(); every_ms > 0) {
+    telemetry_thread = std::thread([&, every_ms] {
+      auto tracking_name = [](slam::Tracking t) {
+        switch (t) {
+        case slam::Tracking::Tracking:
+          return "Tracking";
+        case slam::Tracking::Lost:
+          return "LOST";
+        default:
+          return "Initialising";
+        }
+      };
+      auto dist_text = [](double d) {
+        return d > 1e8 ? std::string("none") : std::format("{:.2f} m", d);
+      };
+      while (g_running) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(every_ms));
+        if (!g_running)
+          break;
+        Telemetry t;
+        {
+          std::lock_guard<std::mutex> lk(g_tele.m);
+          t.state = g_tele.state;
+          t.cmd_linear = g_tele.cmd_linear;
+          t.cmd_angular = g_tele.cmd_angular;
+          t.cmds_sent = g_tele.cmds_sent;
+          t.cmd_ok = g_tele.cmd_ok;
+          t.fix = g_tele.fix;
+          t.fix_valid = g_tele.fix_valid;
+          t.wp_lat = g_tele.wp_lat;
+          t.wp_lon = g_tele.wp_lon;
+          t.wp_type = g_tele.wp_type;
+          t.wp_valid = g_tele.wp_valid;
+        }
+        struct slam::Pose pose {};
+        const bool have_pose = poseState.get(pose);
+        const char *slam_state = tracking_name(backend->status());
+
+        std::string pose_text =
+            have_pose ? std::format("x {:+.2f} y {:+.2f} z {:+.2f} m, yaw "
+                                    "{:+.1f} deg",
+                                    pose.x, pose.y, pose.z,
+                                    pose.yaw * 180.0 / M_PI)
+                      : std::string("no pose yet");
+        std::string gps_text =
+            t.fix_valid ? std::format("lat {:.7f} lon {:.7f} alt {:.1f} m, "
+                                      "heading {:.1f} deg",
+                                      t.fix.lat, t.fix.lon, t.fix.alt,
+                                      t.fix.head)
+                        : std::string("no fix yet");
+        std::string wp_text = "none loaded";
+        if (t.wp_valid) {
+          static const char *kTypes[] = {"gps", "aruco", "object"};
+          wp_text = std::format("{:.7f} {:.7f} ({})", t.wp_lat, t.wp_lon,
+                                t.wp_type >= 0 && t.wp_type < 3
+                                    ? kTypes[t.wp_type]
+                                    : "?");
+          if (t.fix_valid)
+            wp_text += std::format(
+                ", {:.1f} m away at bearing {:.0f} deg",
+                geo_dist_m(t.fix.lat, t.fix.lon, t.wp_lat, t.wp_lon),
+                geo_bearing_deg(t.fix.lat, t.fix.lon, t.wp_lat, t.wp_lon));
+        }
+        const std::string block = std::format(
+            "\n  STATE     {}\n"
+            "  MOTOR     linear {:+.3f} m/s   angular {:+.3f} rad/s   "
+            "({} commands sent, last write {})\n"
+            "  SLAM      {}   pose {}\n"
+            "  GPS       {}\n"
+            "  WAYPOINT  {}\n"
+            "  OBSTACLE  left {}   centre {}   right {}\n"
+            "  MAP       ground plane {:+.2f} m",
+            t.state, t.cmd_linear, t.cmd_angular, t.cmds_sent,
+            t.cmd_ok ? "OK" : "FAILED", slam_state, pose_text, gps_text,
+            wp_text, dist_text(g_obs_left.load()),
+            dist_text(g_obs_center.load()), dist_text(g_obs_right.load()),
+            occupancy_map.groundLevel());
+        spdlog::info("TELEMETRY{}", block);
+        rec.log("telemetry", rerun::TextLog(block));
+      }
+    });
+  }
+
   /* PARSE GNSS WAYPOINTS */
   {
     std::ifstream gnss_file(vm["gnss"].as<std::string>());
@@ -2242,7 +2383,7 @@ int main(int argc, char *argv[]) {
     spdlog::info("Arming ESCs (2 s neutral)...");
     tarzan::tarzan_msg zero = tarzan::get_tarzan_msg(0.0f, 0.0f);
     for (int i = 0; i < 20 && g_running; i++) {
-      serial::write_msg<struct tarzan::tarzan_msg>(serial, zero,
+      drive_write(serial, zero,
                                                    tarzan::TARZAN_MSG_LEN);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -2264,6 +2405,8 @@ int main(int argc, char *argv[]) {
   mapping_thread.join();
   if (gps_thread.joinable())
     gps_thread.join();
+  if (telemetry_thread.joinable())
+    telemetry_thread.join();
 
   delete pid_ctx;
   delete detector;
