@@ -1,5 +1,7 @@
 #include <opencv2/imgproc.hpp>
 #include <spdlog/spdlog.h>
+#include <stella_vslam/config.h>
+#include <yaml-cpp/yaml.h>
 
 #include "slam.hpp"
 #include "slam/stella_backend.hpp"
@@ -15,19 +17,58 @@ namespace {
 const Eigen::Matrix<double, 4, 4> kCameraToBase{
     {0, 0, 1, 0}, {-1, 0, 0, 0}, {0, -1, 0, 0}, {0, 0, 0, 1}};
 
+/* The YAML at config_path, with its Camera block taken from `camera` when
+   one is given. */
+std::shared_ptr<stella_vslam::config>
+loadConfig(const std::string &config_path, const CameraIntrinsics *maybe) {
+  if (maybe == nullptr)
+    return std::make_shared<stella_vslam::config>(config_path);
+  const CameraIntrinsics &camera = *maybe;
+  YAML::Node root = YAML::LoadFile(config_path);
+  YAML::Node cam = root["Camera"];
+  spdlog::info("slam: camera calibration for stella: {}x{} fx {:.2f} fy {:.2f} "
+               "cx {:.2f} cy {:.2f} (the config had {}x{} fx {:.2f} fy {:.2f} "
+               "cx {:.2f} cy {:.2f})",
+               camera.width, camera.height, camera.fx, camera.fy, camera.cx,
+               camera.cy, cam["cols"].as<int>(), cam["rows"].as<int>(),
+               cam["fx"].as<double>(), cam["fy"].as<double>(),
+               cam["cx"].as<double>(), cam["cy"].as<double>());
+  const double old_fx = cam["fx"].as<double>();
+  cam["cols"] = camera.width;
+  cam["rows"] = camera.height;
+  cam["fx"] = camera.fx;
+  cam["fy"] = camera.fy;
+  cam["cx"] = camera.cx;
+  cam["cy"] = camera.cy;
+  if (camera.dist_valid) {
+    const char *keys[5] = {"k1", "k2", "p1", "p2", "k3"};
+    for (int i = 0; i < 5; ++i)
+      cam[keys[i]] = camera.dist[i];
+  }
+  /* stella takes the RGBD baseline as focal_x_baseline / fx, so the product
+     has to move with fx or the baseline (in metres) silently changes. */
+  if (cam["focal_x_baseline"] && old_fx > 0.0)
+    cam["focal_x_baseline"] =
+        cam["focal_x_baseline"].as<double>() * camera.fx / old_fx;
+  return std::make_shared<stella_vslam::config>(root, config_path);
+}
+
 } // namespace
 
 struct StellaBackend::Impl {
   slamHandle handle;
 
-  Impl(const std::string &config_path, const std::string &vocab_path)
-      : handle(config_path, vocab_path) {}
+  Impl(const std::string &config_path, const std::string &vocab_path,
+       const CameraIntrinsics *camera)
+      : handle(loadConfig(config_path, camera), vocab_path) {}
 };
 
 StellaBackend::StellaBackend(const std::string &config_path,
-                             const std::string &vocab_path)
-    : impl_(std::make_unique<Impl>(config_path, vocab_path)) {
-  spdlog::info("slam: stella_vslam up on {} / {}", config_path, vocab_path);
+                             const std::string &vocab_path,
+                             const CameraIntrinsics *camera)
+    : impl_(std::make_unique<Impl>(config_path, vocab_path, camera)) {
+  spdlog::info("slam: stella_vslam up on {} / {}{}", config_path, vocab_path,
+               camera ? " (camera calibration from the device)" : "");
 }
 
 StellaBackend::~StellaBackend() = default;

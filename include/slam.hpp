@@ -27,6 +27,14 @@ struct slamHandle {
     slam.startup();
   }
 
+  /* A config already built -- StellaBackend uses this to hand stella the
+     YAML with the connected camera's own calibration patched in. */
+  slamHandle(std::shared_ptr<stella_vslam::config> cfg,
+             const std::string &vocab_path)
+      : slam_cfg(std::move(cfg)), slam(slam_cfg, vocab_path) {
+    slam.startup();
+  }
+
   /* stella_vslam::system owns the mapping and global-optimisation threads and
      only joins them in shutdown(). Destroying the handle without it leaves
      two joinable std::threads, and ~thread calls std::terminate: any clean

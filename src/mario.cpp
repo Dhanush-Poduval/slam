@@ -1927,9 +1927,11 @@ int main(int argc, char *argv[]) {
      this line. Swapping in AirSlamBackend is a change to this construction
      and to how the RealSense is configured -- backend->wants() says which
      pair of images it needs -- and to nothing else. See
-     docs/AIRSLAM_INTEGRATION.md for what that costs today. */
-  std::unique_ptr<slam::Backend> backend = std::make_unique<slam::StellaBackend>(
-      vm["slam_config"].as<std::string>(), vm["slam_vocab"].as<std::string>());
+     docs/AIRSLAM_INTEGRATION.md for what that costs today.
+
+     Constructed below, once the camera is up: on the real RealSense the
+     backend is handed the device's own calibration. */
+  std::unique_ptr<slam::Backend> backend;
   utils::SharedLatest<struct slam::Pose> poseState;
 
   /* mapping & path planning vars */
@@ -2015,8 +2017,8 @@ int main(int argc, char *argv[]) {
           off(cy, ci.ppy))
         spdlog::warn("slam_config intrinsics (fx {:.1f} fy {:.1f} cx {:.1f} "
                      "cy {:.1f}) differ from this camera's by more than 2%. "
-                     "Put the numbers above into {} -- SLAM scale depends on "
-                     "them.",
+                     "SLAM is given the camera's own numbers, so {} only "
+                     "matters for the sim -- but it is not this unit's.",
                      fx, fy, cx, cy, vm["slam_config"].as<std::string>());
     } catch (const std::exception &e) {
       spdlog::warn("could not read Camera intrinsics from slam_config: {}",
@@ -2047,6 +2049,43 @@ int main(int argc, char *argv[]) {
       }
     }
     spdlog::info("Realsense streaming (warm-up frames received)");
+  }
+
+  /* The SLAM backend. On the real camera, stella tracks on the device's
+     factory calibration rather than the YAML's, which was typed in from one
+     particular D435i: another unit's fx and cy (2 % and 12 px apart on the
+     bench laptop's camera) leave stella failing to initialise. Distortion is
+     only taken when the camera's model is OpenCV's (Brown-Conrady) or has no
+     distortion at all -- the D435i colour stream reports Inverse
+     Brown-Conrady with zero coefficients. The sim keeps its YAML, which was
+     written for its camera. */
+  if (!sim_mode && rs_ptr != nullptr) {
+    const rs2_intrinsics &ci = realsense_config.color_i;
+    slam::CameraIntrinsics camera;
+    camera.width = ci.width;
+    camera.height = ci.height;
+    camera.fx = ci.fx;
+    camera.fy = ci.fy;
+    camera.cx = ci.ppx;
+    camera.cy = ci.ppy;
+    bool all_zero = true;
+    for (float c : ci.coeffs)
+      all_zero = all_zero && c == 0.0f;
+    if (ci.model == RS2_DISTORTION_BROWN_CONRADY || all_zero) {
+      for (int i = 0; i < 5; ++i)
+        camera.dist[i] = ci.coeffs[i];
+      camera.dist_valid = true;
+    } else {
+      spdlog::warn("Realsense colour distortion model {} is not OpenCV's; "
+                   "keeping the slam_config's distortion coefficients",
+                   rs2_distortion_to_string(ci.model));
+    }
+    backend = std::make_unique<slam::StellaBackend>(
+        vm["slam_config"].as<std::string>(), vm["slam_vocab"].as<std::string>(),
+        &camera);
+  } else {
+    backend = std::make_unique<slam::StellaBackend>(
+        vm["slam_config"].as<std::string>(), vm["slam_vocab"].as<std::string>());
   }
 
   /* CONFIGURING NUCLEO COM */
