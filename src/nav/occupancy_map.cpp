@@ -23,6 +23,10 @@ constexpr float kDiag = 1.41421356f;
 
 constexpr float kUnreached = std::numeric_limits<float>::max();
 
+/* How far the ground plane may move per integrate(): 1 cm, ~0.3 m/s at the
+   camera's 30 Hz. See integrate(). */
+constexpr float kGroundStep = 0.01f;
+
 /* A ground plane further than this from the wheel contact plane is not
    terrain, it is a mis-measured sensor mount. Warn rather than fail: the
    estimate still rescues the map, but the extrinsic wants fixing. */
@@ -106,24 +110,69 @@ float OccupancyMap::estimateGround(
      measured plane still puts flat ground back at zero. */
   const float window_sq = params_.ground_window * params_.ground_window;
 
-  double sum = 0.0;
-  int count = 0;
+  std::vector<float> candidates;
+  candidates.reserve(cloud.points.size() / 4);
   for (const auto &point : cloud.points) {
     if (point.x * point.x + point.y * point.y > window_sq)
       continue;
     if (point.z > params_.ground_max_height)
       continue;
-    sum += point.z;
-    count++;
+    candidates.push_back(point.z);
   }
 
-  if (count == 0) {
+  if (candidates.empty()) {
     spdlog::debug("OccupancyMap: no ground candidates within {:.1f} m, "
                   "keeping the previous plane at {:.2f} m",
                   params_.ground_window, ground_level_);
     return ground_level_;
   }
 
+  /* Not the mean of the candidates. It used to be, and the mean of
+     "everything below ground_max_height" is only the ground when the ground
+     is all there is: with sensor.offset.z off by more than the cap, or a
+     table top, a step or a pit's floor in the window, it averaged two
+     surfaces into a height neither has, and every cell of the real ground
+     then read as a ditch or a bump. The ground is the largest flat surface
+     at the bottom of the view, so: histogram the heights in 5 cm bins, take
+     the lowest bin that holds a real share of the candidates (a few stray
+     low returns are not a floor), and average just the points within a bin
+     of it. */
+  constexpr float kBin = 0.05f;
+  const auto [lo_it, hi_it] =
+      std::minmax_element(candidates.begin(), candidates.end());
+  const float lo = *lo_it;
+  const int bins = std::max(1, static_cast<int>((*hi_it - lo) / kBin) + 1);
+  std::vector<int> hist(bins, 0);
+  for (float z : candidates)
+    hist[std::min(bins - 1, static_cast<int>((z - lo) / kBin))]++;
+
+  /* A bin is "real" at 20 % of the fullest one, or 2 % of all candidates
+     when that is larger -- whichever keeps a sparse scatter of low noise
+     from posing as the floor. Then step to the local peak above it, so the
+     plane is centred on the surface and not on its lower edge. */
+  const int peak = *std::max_element(hist.begin(), hist.end());
+  const int floor_count = std::max(
+      peak / 5, static_cast<int>(candidates.size() / 50));
+  int ground_bin = 0;
+  while (ground_bin < bins - 1 && hist[ground_bin] < floor_count)
+    ground_bin++;
+  while (ground_bin < bins - 1 && hist[ground_bin + 1] > hist[ground_bin])
+    ground_bin++;
+
+  const float centre = lo + (ground_bin + 0.5f) * kBin;
+  double sum = 0.0;
+  int count = 0;
+  for (float z : candidates) {
+    if (std::abs(z - centre) <= kBin) {
+      sum += z;
+      count++;
+    }
+  }
+  /* A floor needs more than a handful of points behind it; with fewer, this
+     frame says nothing and the plane stays where it was. */
+  constexpr int kMinGroundPoints = 50;
+  if (count < kMinGroundPoints)
+    return ground_level_;
   return static_cast<float>(sum / count);
 }
 
@@ -153,7 +202,20 @@ void OccupancyMap::integrate(pcl::PointCloud<pcl::PointXYZ>::Ptr cloud,
   }
 
   if (params_.estimate_ground) {
-    ground_level_ = estimateGround(*cloud);
+    /* The sensor's height over the ground does not change from one frame to
+       the next -- the wheels are on it -- so the plane is not re-measured
+       from scratch each frame: it follows this frame's estimate by at most
+       kGroundStep. Re-measured raw, it jumped whenever the floor left the
+       view and a table top or bed became the lowest surface, and every cell
+       of the map flipped free/obstacle with it. A view of something else
+       now has to persist for seconds to move it. The first frame (and the
+       first after clear()) takes the measurement as is. */
+    const float measured = estimateGround(*cloud);
+    if (integrations_ == 0)
+      ground_level_ = measured;
+    else
+      ground_level_ += std::clamp(measured - ground_level_, -kGroundStep,
+                                  kGroundStep);
     if (std::abs(ground_level_) > kImplausibleGround)
       spdlog::warn("OccupancyMap: ground plane measured at {:.2f} m. Check "
                    "sensor.offset.z in the gridmap config -- terrain does not "

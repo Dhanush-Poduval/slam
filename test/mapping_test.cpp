@@ -501,6 +501,43 @@ int main(int argc, char **argv) {
           "z and yaw pass through untouched");
   }
 
+  std::printf("\n9. the ground is the floor, not the mean of what is low\n");
+  {
+    /* The bench case that broke the old estimate: the camera 0.40 m lower
+       than sensor.offset.z says, so the floor arrives at z = -0.40 in the
+       base frame, plus a 2 m x 2 m table top at +0.15 -- under
+       ground_max_height, so a ground candidate too -- and a scatter of stray
+       low returns. The mean of all that is about -0.26: the floor would then
+       read 0.14 m low everywhere and the table only 0.41 m high. The floor
+       is the largest flat surface at the bottom, and that is what has to
+       come out. Built directly in the base frame, so T_base_sensor is
+       identity. */
+    auto cloud = pcl::PointCloud<pcl::PointXYZ>::Ptr(
+        new pcl::PointCloud<pcl::PointXYZ>);
+    auto on_table = [](double x, double y) {
+      return x >= 2.0 && x <= 4.0 && y >= 0.0 && y <= 2.0;
+    };
+    for (double x = 0.5; x <= 4.5; x += 0.05)
+      for (double y = -2.0; y <= 2.0; y += 0.05)
+        cloud->push_back(pcl::PointXYZ(x, y, on_table(x, y) ? 0.15f : -0.40f));
+    for (int i = 0; i < 20; ++i) // stray low returns
+      cloud->push_back(pcl::PointXYZ(1.0 + 0.1 * i, -1.5, -0.90f));
+
+    nav::OccupancyMap map(map_params);
+    map.recenter(0.0, 0.0);
+    map.integrate(cloud, Eigen::Matrix4d::Identity(),
+                  Eigen::Matrix4d::Identity());
+    std::printf("     ground plane measured at %.3f m (the floor is at -0.40)\n",
+                map.groundLevel());
+    check(std::abs(map.groundLevel() + 0.40) < 0.03,
+          "the plane is the floor, not dragged up by the table or down by "
+          "the strays");
+    check(!map.occupied(1.0, -1.0) && map.traversal_cost(1.0, -1.0) == 0.0,
+          "open floor maps as free");
+    check(map.occupied(3.0, 1.0), "the table, 0.55 m above the floor, is an "
+                                  "obstacle");
+  }
+
   std::printf("\n%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED",
               failures, failures == 1 ? "" : "s");
   return failures ? 1 : 0;
