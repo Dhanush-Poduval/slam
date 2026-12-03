@@ -46,6 +46,7 @@
 #include "nav/occupancy_map.hpp"
 #include "nav/planner_astar.hpp"
 #include "pid.hpp"
+#include "imu.hpp"
 #include "serial.hpp"
 #include "slam/backend.hpp"
 #include "slam/mount.hpp"
@@ -89,6 +90,14 @@ constexpr auto kGridLogInterval = std::chrono::milliseconds(200);
 std::atomic<double> g_obs_center{1e9};
 std::atomic<double> g_obs_left{1e9};
 std::atomic<double> g_obs_right{1e9};
+
+/* Bumped by localize() each time SLAM publishes a fresh pose, so mapping()
+   can tell a pose that is being tracked from the last one left standing
+   after tracking was lost. */
+std::atomic<uint64_t> g_pose_seq{0};
+
+/* Where mapping() is taking the heading from right now, for telemetry. */
+std::atomic<const char *> g_map_heading{"none yet"};
 
 /* What --telemetry_ms prints: the newest of everything the FSM decides and
    sends, gathered where it happens so one printer thread can show it all
@@ -370,6 +379,7 @@ auto localize(slam::Backend &backend,
     if (backend.track(frame, pose)) {
       pose = slam::baseFromCamera(pose, camera_mount[0], camera_mount[1]);
       poseState.set(pose);
+      g_pose_seq.fetch_add(1);
 
       std::string coordinates =
           std::format("x: {} y: {} yaw: {}", pose.x, pose.y, pose.yaw);
@@ -382,7 +392,8 @@ auto localize(slam::Backend &backend,
 auto mapping(nav::OccupancyMap &occupancy_map,
              utils::SharedLatest<struct slam::Pose> &poseState,
              zmq::socket_t &sub, const rerun::RecordingStream &rec,
-             utils::rs_config realsense_config, bool use_lidar) -> void {
+             utils::rs_config realsense_config, bool use_lidar,
+             const imu::Orientation *imu, bool imu_level) -> void {
 
   struct slam::Pose pose;
   std::vector<zmq::message_t> pointcloud_msg;
@@ -438,6 +449,18 @@ auto mapping(nav::OccupancyMap &occupancy_map,
 
   Eigen::Affine3d T_world_base = Eigen::Affine3d::Identity();
   auto last_grid_log = std::chrono::steady_clock::time_point{};
+
+  /* Heading when SLAM is not tracking, from the camera's IMU (see the pose
+     block in the loop). The mount as configured, kept to restore after
+     levelling. */
+  const Eigen::Matrix3d kCameraRot = utils::T_camera_base.block<3, 3>(0, 0);
+  const Eigen::Matrix3d mount_rotation = T_base_sensor.linear();
+  uint64_t anchor_seq = 0;
+  double anchor_slam_yaw = 0.0, anchor_imu_yaw = 0.0;
+  auto last_fresh_pose = std::chrono::steady_clock::time_point{};
+  bool had_slam = false;
+  double imu_origin_yaw = 0.0;
+  bool imu_origin_set = false;
 
   while (g_running) {
 
@@ -500,24 +523,77 @@ auto mapping(nav::OccupancyMap &occupancy_map,
       g_obs_right.store(r);
     }
 
-    if (!poseState.get(pose)) {
+    /* Where the rover is and which way it faces. SLAM owns position. The
+       heading is SLAM's while it is tracking; when it is not, SLAM leaves
+       its last pose standing and every new view used to be painted into
+       that one frozen heading -- the map grew one wedge, however the camera
+       turned. With the D435i's IMU the heading carries on from SLAM's last
+       one by however far the gyro says the camera has turned since, and
+       before SLAM has any pose (start-up, or just after a reset) the map
+       builds at the origin on the gyro alone. Position does not move
+       without SLAM: turn in place, the map follows; drive, it does not. */
+    const bool have_slam = poseState.get(pose);
+    const bool imu_ok = !use_lidar && imu != nullptr && imu->ready();
+    imu::HeadingTilt ht;
+    if (imu_ok)
+      ht = imu::split(imu->rotation(), kCameraRot);
+
+    if (!have_slam && !imu_ok) {
       spdlog::warn("GridMap : No pose available yet, skipping cloud");
       continue;
     }
 
+    double yaw = 0.0;
+    Eigen::Vector3d position = Eigen::Vector3d::Zero();
+    const auto now = std::chrono::steady_clock::now();
+    if (have_slam) {
+      const uint64_t seq = g_pose_seq.load();
+      if (seq != anchor_seq) {
+        anchor_seq = seq;
+        anchor_slam_yaw = pose.yaw;
+        anchor_imu_yaw = ht.yaw;
+        last_fresh_pose = now;
+      }
+      const bool stale = imu_ok && now - last_fresh_pose >
+                                       std::chrono::milliseconds(300);
+      yaw = stale ? anchor_slam_yaw +
+                        utils::normalize_angle(ht.yaw - anchor_imu_yaw)
+                  : pose.yaw;
+      position = Eigen::Vector3d(pose.x, pose.y, pose.z);
+      g_map_heading.store(stale ? "IMU (SLAM not tracking)" : "SLAM");
+    } else {
+      /* No SLAM pose. When one was just lost to a reset, SLAM's next frame
+         starts where the camera is now, so start the IMU frame here too. */
+      if (!imu_origin_set || had_slam) {
+        imu_origin_yaw = ht.yaw;
+        imu_origin_set = true;
+      }
+      yaw = utils::normalize_angle(ht.yaw - imu_origin_yaw);
+      g_map_heading.store("IMU (no SLAM pose yet)");
+    }
+    had_slam = have_slam;
+
+    /* Optionally level the cloud by gravity: right for a camera held or
+       stood on a bench, where the "body" is the camera; on the rover the
+       camera is bolted to the body and the map wants heights relative to
+       the ground the rover stands on, so it stays off there. */
+    if (!use_lidar)
+      T_base_sensor.linear() =
+          imu_level && imu_ok ? Eigen::Matrix3d(ht.tilt * kCameraRot)
+                              : mount_rotation;
+
     /* Only the rover's own pose changes per frame. Dropping the yaw term
        stamps obstacles into the map as if the rover never turned. */
     T_world_base.linear() =
-        Eigen::AngleAxisd(pose.yaw, Eigen::Vector3d::UnitZ())
-            .toRotationMatrix();
-    T_world_base.translation() = Eigen::Vector3d(pose.x, pose.y, pose.z);
+        Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+    T_world_base.translation() = position;
 
     /* Follow the rover before folding the cloud in, so the points land on a
        grid that still covers it. The map used to be a fixed box around the
        SLAM origin, which put the rover off its own map once it got further
        than dim/2 -- 10 m with the sim config, against a first waypoint 14 m
        out. */
-    occupancy_map.recenter(pose.x, pose.y);
+    occupancy_map.recenter(position.x(), position.y());
 
     /* Kept apart on purpose: the map applies the config's rover-relative
        passthrough limits in the base frame, between the two. */
@@ -535,8 +611,9 @@ auto mapping(nav::OccupancyMap &occupancy_map,
 
     /* Only the first grid is a milestone -- the FSM waits on it once before
        leaving BOOT. Signalling every iteration would be harmless but taking
-       the lock every frame is not. */
-    if (!map_sync.flag) {
+       the lock every frame is not. A grid built on the IMU alone does not
+       count: the FSM plans on SLAM's pose, so it waits for one. */
+    if (!map_sync.flag && have_slam) {
       std::lock_guard<std::mutex> lock(map_sync.mtx);
       map_sync.flag = true;
       map_sync.cv.notify_all();
@@ -1923,6 +2000,16 @@ int main(int argc, char *argv[]) {
       "board carries 0.336). approach() ranges the tag from it.")(
       "approach_stop", po::value<float>()->default_value(1.5f),
       "how far from an ArUco post to stop, metres. URC scores inside 2.0.")(
+      "imu_heading", po::value<bool>()->default_value(true),
+      "real camera only: while SLAM is not tracking, turn the map with the "
+      "D435i's gyro instead of painting every view into SLAM's last heading "
+      "(one wedge); before SLAM's first pose, map at the origin on the gyro. "
+      "Position still comes only from SLAM.")(
+      "imu_level", po::bool_switch(),
+      "real camera only: level the cloud by gravity from the D435i's "
+      "accelerometer before mapping. For a camera held by hand or stood on "
+      "a bench; leave off on the rover, where heights should be relative "
+      "to the ground the rover stands on.")(
       "telemetry_ms", po::value<int>()->default_value(500),
       "print a telemetry block this often, ms: FSM state, the drive command "
       "sent to the Tarzan, SLAM status and pose, GPS, distance and bearing "
@@ -2156,6 +2243,22 @@ int main(int argc, char *argv[]) {
         vm["slam_config"].as<std::string>(), vm["slam_vocab"].as<std::string>());
   }
 
+  /* The camera's IMU, for the map's heading while SLAM is not tracking and
+     for --imu_level. Real camera only: the sim publishes no motion data. */
+  imu::Orientation imu_orientation;
+  rs2::sensor imu_sensor;
+  const bool imu_level = vm["imu_level"].as<bool>();
+  bool imu_running = false;
+  if (!sim_mode && rs_ptr != nullptr &&
+      (vm["imu_heading"].as<bool>() || imu_level)) {
+    try {
+      imu_sensor = imu::start(rs_ptr->selection.get_device(), imu_orientation);
+      imu_running = true;
+    } catch (const std::exception &e) {
+      spdlog::warn("No IMU ({}): the map follows SLAM's heading only", e.what());
+    }
+  }
+
   /* CONFIGURING NUCLEO COM */
   std::string SERIAL_PORT = vm["serial"].as<std::string>();
   int BAUDRATE = vm["br"].as<int>();
@@ -2248,7 +2351,9 @@ int main(int argc, char *argv[]) {
                            map_params.sensor_offset[2]});
   std::thread mapping_thread(mapping, std::ref(occupancy_map),
                              std::ref(poseState), std::ref(mapping_sub),
-                             std::ref(rec), realsense_config, use_lidar);
+                             std::ref(rec), realsense_config, use_lidar,
+                             imu_running ? &imu_orientation : nullptr,
+                             imu_level);
   /* GPS reader: in GPS mode the FSM's plan()/traverse() steer by GPS, fed by
      this background, glitch-filtered reader so the serial read never stalls the
      drive loop. */
@@ -2329,12 +2434,12 @@ int main(int argc, char *argv[]) {
             "  GPS       {}\n"
             "  WAYPOINT  {}\n"
             "  OBSTACLE  left {}   centre {}   right {}\n"
-            "  MAP       ground plane {:+.2f} m",
+            "  MAP       ground plane {:+.2f} m   heading from {}",
             t.state, t.cmd_linear, t.cmd_angular, t.cmds_sent,
             t.cmd_ok ? "OK" : "FAILED", slam_state, pose_text, gps_text,
             wp_text, dist_text(g_obs_left.load()),
             dist_text(g_obs_center.load()), dist_text(g_obs_right.load()),
-            occupancy_map.groundLevel());
+            occupancy_map.groundLevel(), g_map_heading.load());
         spdlog::info("TELEMETRY{}", block);
         rec.log("telemetry", rerun::TextLog(block));
       }
@@ -2407,6 +2512,7 @@ int main(int argc, char *argv[]) {
     gps_thread.join();
   if (telemetry_thread.joinable())
     telemetry_thread.join();
+  imu::stop(imu_sensor);
 
   delete pid_ctx;
   delete detector;
