@@ -200,6 +200,13 @@ if(BUILD_TESTS)
   target_link_libraries(planner_test PRIVATE nav_planner)
   add_test(NAME planner COMMAND planner_test)
 
+  # gps filter test -- include/gps_filter.hpp against the GPS the rover had on
+  # 2026-12-04 (still rover, fixes drifting 10-25 m), plus driving, a glitch,
+  # being carried and a clean fix. Header-only, links nothing.
+  add_executable(gps_filter_test test/gps_filter_test.cpp)
+  target_include_directories(gps_filter_test PRIVATE include)
+  add_test(NAME gps_filter COMMAND gps_filter_test)
+
   # aruco test -- src/aruco.cpp is not in the tree, so only wire this up if it
   # reappears. Referencing it unconditionally fails the configure step.
   if(EXISTS ${CMAKE_SOURCE_DIR}/src/aruco.cpp)
