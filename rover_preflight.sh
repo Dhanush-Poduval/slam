@@ -67,7 +67,7 @@ if (( LAPTOP )); then
   else
     fail "cannot take a sleep/lid inhibitor: keep the lid open and the laptop on mains"
   fi
-  hogs=$(ps -eo pcpu,comm --sort=-pcpu | awk 'NR>1 && $1>50 {print $2"("$1"%)"}' | head -3 | tr '\n' ' ')
+  hogs=$(ps -eo pcpu,comm --sort=-pcpu | awk 'NR>1 && $1>50 && $2!="ps" {print $2"("$1"%)"}' | head -3 | tr '\n' ' ')
   [[ -z "$hogs" ]] && pass "nothing else hogging the CPU" || fail "busy CPU: $hogs"
 fi
 
@@ -109,11 +109,16 @@ else
 fi
 
 # -- Tarzan ------------------------------------------------------------------
-tz=$(ls /dev/serial/by-id/usb-ZEPHYR_Team_RUDRA_Tarzan_*-if00 2>/dev/null | head -1)
+tz=$(ls /dev/serial/by-id/usb-ZEPHYR_Team_RUDRA_Tarzan_*-if00 \
+         /dev/serial/by-id/usb-STMicroelectronics_STLINK-V3_*-if02 2>/dev/null | head -1)
 if [[ -n "$tz" ]]; then
-  pass "Tarzan found: $tz -> $(readlink -f "$tz")"
+  pass "board port: $tz -> $(readlink -f "$tz")"
+  stty -F "$tz" "${BAUD:-115200}" raw -echo 2>/dev/null || true
+  heard=$(timeout 3 cat "$tz" 2>/dev/null | wc -c)
+  (( ${heard:-0} > 0 )) && pass "board is talking: $heard bytes in 3 s at ${BAUD:-115200}" ||
+    fail "board port is silent at ${BAUD:-115200} baud -- mario will abort (firmware? baud?)"
   if [[ -x "$HERE/../print_gps" ]]; then
-    gps=$(timeout 6 "$HERE/../print_gps" "$tz" 230400 2>&1 | tail -3)
+    gps=$(timeout 6 "$HERE/../print_gps" "$tz" 115200 2>&1 | tail -3)
     grep -q 'GPS lat\|lat=' <<<"$gps" && pass "Tarzan GPS frames decode" ||
       fail "no GPS frames from the Tarzan in 6 s"
     echo "$gps" | sed 's/^/      /'

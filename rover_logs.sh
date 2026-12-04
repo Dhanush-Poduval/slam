@@ -8,4 +8,4 @@ mkdir -p "$(dirname "$LOG")"; touch "$LOG"
 export DISPLAY="${DISPLAY:-:1}"
 gnome-terminal --title="mario: full log" -- bash -c "tail -n 200 -F '$LOG'; exec bash"
 gnome-terminal --title="mario: state + motor commands" -- bash -c \
-  "tail -n 200 -F '$LOG' | grep --line-buffered -E 'STATE|MOTOR|SLAM |OBSTACLE|WAYPOINT|State:|clipped|Waypoint:|mission|ERROR|error|FAULT|ESTOP'; exec bash"
+  "tail -n 200 -F '$LOG' | grep --line-buffered -E 'STATE|MOTOR|BOARD|GPS |SLAM |OBSTACLE|WAYPOINT|State:|clipped|Waypoint:|mission|ERROR|error|FAULT|ESTOP'; exec bash"
