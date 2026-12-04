@@ -115,6 +115,12 @@ struct Telemetry {
   double wp_lat = 0.0, wp_lon = 0.0;
   int wp_type = -1;
   bool wp_valid = false;
+  /* The link from the board: every packet read, good or not. */
+  uint64_t rx_ok = 0;       // packets read and decoded
+  uint64_t rx_failed = 0;   // reads that timed out or failed
+  uint64_t rx_no_fix = 0;   // packets read whose GPS had no fix
+  std::chrono::steady_clock::time_point rx_last{}; // last good packet
+  serial::Error rx_last_err = serial::ReadSuccess;
 };
 Telemetry g_tele;
 
@@ -125,23 +131,47 @@ Telemetry g_tele;
    in m/s and |angular| in rad/s. Applied here, where every write to the
    Tarzan passes, so no controller, recovery or GPS-nav path can exceed it. */
 std::atomic<float> g_max_motor{0.5f};
+/* Turning has its own ceiling, --max_turn: on the rover the wheels do not
+   turn the chassis on the spot below about 1.0 rad/s. */
+std::atomic<float> g_max_turn{1.0f};
+/* Obstacle scan band, camera optical frame: points nearer than --obs_z_min
+   or lower than --obs_y_hi below the camera are ignored. */
+std::atomic<float> g_obs_z_min{0.25f};
+std::atomic<float> g_obs_y_hi{0.35f};
+/* The motors ignore small commands: on the rover (2026-12-04, CN13 link)
+   0.3 m/s and 0.5 rad/s did not move the wheels, 0.5 m/s and 1.0 rad/s did.
+   --min_linear / --min_turn raise any non-zero command to at least this, so
+   the controllers' small corrections still move the rover. 0 = off. */
+std::atomic<float> g_min_linear{0.0f};
+std::atomic<float> g_min_turn{0.0f};
+/* Raise a non-zero command to the floor, keeping its sign. A command that is
+   practically zero stays zero: that is a stop. */
+static float lift(float v, float floor) {
+  if (floor <= 0.0f || std::abs(v) < 0.02f || std::abs(v) >= floor)
+    return v;
+  return std::copysign(floor, v);
+}
 
 serial::Error drive_write(boost::asio::serial_port *s,
                           const struct tarzan::tarzan_msg &requested,
                           size_t len) {
   struct tarzan::tarzan_msg msg = requested;
   const float cap = g_max_motor.load();
-  const float lin = std::clamp(requested.cmd.linear_x, -cap, cap);
-  const float ang = std::clamp(requested.cmd.angular_z, -cap, cap);
+  const float turn_cap = g_max_turn.load();
+  const float lin = std::clamp(lift(requested.cmd.linear_x, g_min_linear.load()),
+                               -cap, cap);
+  const float ang = std::clamp(lift(requested.cmd.angular_z, g_min_turn.load()),
+                               -turn_cap, turn_cap);
   if (lin != requested.cmd.linear_x || ang != requested.cmd.angular_z) {
     /* Rebuilt rather than edited: the crc covers the twist. */
     msg = tarzan::get_tarzan_msg(lin, ang);
     static auto last_warn = std::chrono::steady_clock::time_point{};
     if (std::chrono::steady_clock::now() - last_warn > std::chrono::seconds(2)) {
-      spdlog::warn("drive: clipped linear {:+.2f} -> {:+.2f} m/s, angular "
-                   "{:+.2f} -> {:+.2f} rad/s (--max_motor {:.2f})",
+      spdlog::info("drive: adjusted linear {:+.2f} -> {:+.2f} m/s, angular "
+                   "{:+.2f} -> {:+.2f} rad/s (limits {:.2f} m/s, {:.2f} rad/s; "
+                   "minimums {:.2f}, {:.2f})",
                    requested.cmd.linear_x, lin, requested.cmd.angular_z, ang,
-                   cap);
+                   cap, turn_cap, g_min_linear.load(), g_min_turn.load());
       last_warn = std::chrono::steady_clock::now();
     }
   }
@@ -152,6 +182,34 @@ serial::Error drive_write(boost::asio::serial_port *s,
   g_tele.cmd_angular = msg.cmd.angular_z;
   g_tele.cmds_sent++;
   g_tele.cmd_ok = err == serial::Error::WriteSuccess;
+  spdlog::debug("drive: sent linear {:+.3f} m/s angular {:+.3f} rad/s ({})",
+                msg.cmd.linear_x, msg.cmd.angular_z,
+                g_tele.cmd_ok ? "OK" : serial::get_error(err));
+  return err;
+}
+
+/* Every packet read from the board goes through here, so the telemetry shows
+   whether the board is talking at all -- the 2026-12-03 runs opened the port
+   but never heard a byte. Same signature and result as serial::read_msg. */
+serial::Error board_read(boost::asio::serial_port *s,
+                         struct tarzan::base_station_msg *wire, size_t len) {
+  const serial::Error err =
+      serial::read_msg<struct tarzan::base_station_msg>(s, wire, len);
+  std::lock_guard<std::mutex> lk(g_tele.m);
+  g_tele.rx_last_err = err;
+  if (err != serial::ReadSuccess) {
+    g_tele.rx_failed++;
+    spdlog::debug("board: read failed: {}", serial::get_error(err));
+    return err;
+  }
+  g_tele.rx_ok++;
+  g_tele.rx_last = std::chrono::steady_clock::now();
+  const struct tarzan::geodetic g = tarzan::from_wire(*wire);
+  if (!tarzan::has_fix(g))
+    g_tele.rx_no_fix++;
+  spdlog::debug("board: packet lat {:.7f} lon {:.7f} alt {:.1f} head {:.1f}{}",
+                g.lat, g.lon, g.alt, g.head,
+                tarzan::has_fix(g) ? "" : " (no fix)");
   return err;
 }
 
@@ -204,7 +262,7 @@ auto gps_reader(boost::asio::serial_port *serial) -> void {
   int rejects = 0;
   while (g_running) {
     struct tarzan::base_station_msg wire {};
-    if (serial::read_msg<struct tarzan::base_station_msg>(
+    if (board_read(
             serial, &wire, tarzan::GEODETIC_MSG_LEN) != serial::ReadSuccess)
       continue;
     const struct tarzan::geodetic f = tarzan::from_wire(wire);
@@ -517,10 +575,12 @@ auto mapping(nav::OccupancyMap &occupancy_map,
        it works while SLAM is lost -- which is exactly when GPS nav needs it.
        The y band and widths are camera-mount dependent; tune on the rover. */
     if (!use_lidar) {
-      const float z_min = 0.25f, z_max = 4.0f; // forward range to care about
-      const float y_lo = -0.6f, y_hi = 0.35f;  // vertical band, excludes ground
+      const float z_min = g_obs_z_min.load(), z_max = 4.0f; // forward range
+      const float y_lo = -0.6f, y_hi = g_obs_y_hi.load(); // vertical band,
+                                                          // excludes ground
       const float half_w = 0.35f;              // centre wedge half-width (m)
       double c = 1e9, l = 1e9, r = 1e9;
+      float cy = 0.0f, cx = 0.0f; // where the nearest centre point is
       for (size_t i = 0; i < num_points; ++i) {
         const float x = points_buffer[3 * i + 0];
         const float y = points_buffer[3 * i + 1];
@@ -530,8 +590,11 @@ auto mapping(nav::OccupancyMap &occupancy_map,
         if (y < y_lo || y > y_hi)
           continue; // skip ground and overhead
         if (std::fabs(x) <= half_w) {
-          if (z < c)
+          if (z < c) {
             c = z;
+            cy = y;
+            cx = x;
+          }
         } else if (x < 0.0f) { // optical x>0 is right, x<0 is left
           if (z < l)
             l = z;
@@ -543,6 +606,13 @@ auto mapping(nav::OccupancyMap &occupancy_map,
       g_obs_center.store(c);
       g_obs_left.store(l);
       g_obs_right.store(r);
+      static auto last_obs_log = std::chrono::steady_clock::time_point{};
+      if (c < 1e8 &&
+          std::chrono::steady_clock::now() - last_obs_log > std::chrono::seconds(1)) {
+        last_obs_log = std::chrono::steady_clock::now();
+        spdlog::debug("obstacle: nearest centre point x {:+.2f} y {:+.2f} (down) "
+                      "z {:.2f} m (camera frame)", cx, cy, c);
+      }
     }
 
     /* Where the rover is and which way it faces. SLAM owns position. The
@@ -1131,7 +1201,7 @@ public:
           std::chrono::seconds(1)) {
         last_gps_log = std::chrono::steady_clock::now();
         struct tarzan::base_station_msg wire{};
-        if (serial::read_msg<struct tarzan::base_station_msg>(
+        if (board_read(
                 serial, &wire, tarzan::GEODETIC_MSG_LEN) ==
             serial::ReadSuccess) {
           const struct tarzan::geodetic g = tarzan::from_wire(wire);
@@ -1493,7 +1563,7 @@ public:
     bool stopped = false;
     for (;;) {
       struct tarzan::base_station_msg wire{};
-      serial::Error err = serial::read_msg<struct tarzan::base_station_msg>(
+      serial::Error err = board_read(
           serial, &wire, tarzan::GEODETIC_MSG_LEN);
       if (err != serial::ReadSuccess) {
         spdlog::error("plan: {}", serial::get_error(err));
@@ -1538,7 +1608,7 @@ public:
      to a logical fix. Returns false on no valid frame this call. */
   auto read_one_fix(struct tarzan::geodetic &fix) -> bool {
     struct tarzan::base_station_msg wire{};
-    if (serial::read_msg<struct tarzan::base_station_msg>(
+    if (board_read(
             serial, &wire, tarzan::GEODETIC_MSG_LEN) != serial::ReadSuccess)
       return false;
     fix = tarzan::from_wire(wire);
@@ -2047,9 +2117,23 @@ int main(int argc, char *argv[]) {
       "a bench; leave off on the rover, where heights should be relative "
       "to the ground the rover stands on.")(
       "max_motor", po::value<float>()->default_value(0.5f),
-      "hard limit on every drive command sent to the Tarzan: |linear| m/s "
-      "and |angular| rad/s are clipped to this, whatever --linear, "
-      "--angular or any controller asks for.")(
+      "hard limit on |linear| m/s of every drive command sent to the "
+      "Tarzan, whatever --linear or any controller asks for.")(
+      "obs_z_min", po::value<float>()->default_value(0.25f),
+      "obstacle scan ignores points nearer than this, m (camera forward).")(
+      "obs_y_hi", po::value<float>()->default_value(0.35f),
+      "obstacle scan ignores points more than this far below the camera, m "
+      "(keeps the ground out).")(
+      "max_turn", po::value<float>()->default_value(1.0f),
+      "hard limit on |angular| rad/s of every drive command.")(
+      "min_linear", po::value<float>()->default_value(0.0f),
+      "raise any non-zero |linear| below this up to it (motor dead band); "
+      "0 = off.")(
+      "min_turn", po::value<float>()->default_value(0.0f),
+      "raise any non-zero |angular| below this up to it (motor dead band); "
+      "0 = off.")(
+      "log_level", po::value<std::string>()->default_value("info"),
+      "info, or debug for every drive command and board packet, or trace")(
       "telemetry_ms", po::value<int>()->default_value(500),
       "print a telemetry block this often, ms: FSM state, the drive command "
       "sent to the Tarzan, SLAM status and pose, GPS, distance and bearing "
@@ -2068,6 +2152,13 @@ int main(int argc, char *argv[]) {
     std::cout << desc << "\n";
     return 1;
   }
+
+  if (const auto lvl = spdlog::level::from_str(vm["log_level"].as<std::string>());
+      lvl != spdlog::level::off)
+    spdlog::set_level(lvl);
+  else
+    spdlog::warn("--log_level {}: not a level, staying at info",
+                 vm["log_level"].as<std::string>());
 
   /* Everything below reads these with vm[...].as<>(), which throws on a
      missing option rather than telling you which one you forgot. */
@@ -2097,8 +2188,15 @@ int main(int argc, char *argv[]) {
      obstacle avoidance survives. */
   const bool gps_nav = vm["gps_nav"].as<bool>();
   g_max_motor.store(std::abs(vm["max_motor"].as<float>()));
-  spdlog::info("Drive commands limited to +/-{:.2f} (m/s, rad/s)",
-               g_max_motor.load());
+  g_max_turn.store(std::abs(vm["max_turn"].as<float>()));
+  g_obs_z_min.store(vm["obs_z_min"].as<float>());
+  g_obs_y_hi.store(vm["obs_y_hi"].as<float>());
+  g_min_linear.store(std::abs(vm["min_linear"].as<float>()));
+  g_min_turn.store(std::abs(vm["min_turn"].as<float>()));
+  spdlog::info("Drive commands: linear up to {:.2f} m/s (minimum {:.2f}), "
+               "angular up to {:.2f} rad/s (minimum {:.2f})",
+               g_max_motor.load(), g_min_linear.load(), g_max_turn.load(),
+               g_min_turn.load());
   const std::string zmq_endpoint = vm["zmq_endpoint"].as<std::string>();
   if (sim_mode && zmq_endpoint.rfind("inproc://", 0) == 0) {
     spdlog::error("--sim needs an inter-process --zmq_endpoint "
@@ -2439,7 +2537,24 @@ int main(int argc, char *argv[]) {
           t.wp_lon = g_tele.wp_lon;
           t.wp_type = g_tele.wp_type;
           t.wp_valid = g_tele.wp_valid;
+          t.rx_ok = g_tele.rx_ok;
+          t.rx_failed = g_tele.rx_failed;
+          t.rx_no_fix = g_tele.rx_no_fix;
+          t.rx_last = g_tele.rx_last;
+          t.rx_last_err = g_tele.rx_last_err;
         }
+        std::string board_text = std::format(
+            "{} packets OK, {} failed, {} without a fix, last good {}",
+            t.rx_ok, t.rx_failed, t.rx_no_fix,
+            t.rx_ok == 0
+                ? std::string("never")
+                : std::format("{:.1f} s ago",
+                              std::chrono::duration<double>(
+                                  std::chrono::steady_clock::now() - t.rx_last)
+                                  .count()));
+        if (t.rx_last_err != serial::ReadSuccess)
+          board_text += std::format("   (last read: {})",
+                                    serial::get_error(t.rx_last_err));
         struct slam::Pose pose {};
         const bool have_pose = poseState.get(pose);
         const char *slam_state = tracking_name(backend->status());
@@ -2474,12 +2589,13 @@ int main(int argc, char *argv[]) {
             "  MOTOR     linear {:+.3f} m/s   angular {:+.3f} rad/s   "
             "({} commands sent, last write {})\n"
             "  SLAM      {}   pose {}\n"
+            "  BOARD     {}\n"
             "  GPS       {}\n"
             "  WAYPOINT  {}\n"
             "  OBSTACLE  left {}   centre {}   right {}\n"
             "  MAP       ground plane {:+.2f} m   heading from {}",
             t.state, t.cmd_linear, t.cmd_angular, t.cmds_sent,
-            t.cmd_ok ? "OK" : "FAILED", slam_state, pose_text, gps_text,
+            t.cmd_ok ? "OK" : "FAILED", slam_state, pose_text, board_text, gps_text,
             wp_text, dist_text(g_obs_left.load()),
             dist_text(g_obs_center.load()), dist_text(g_obs_right.load()),
             occupancy_map.groundLevel(), g_map_heading.load());
