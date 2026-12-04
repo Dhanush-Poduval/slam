@@ -47,6 +47,7 @@
 #include "nav/occupancy_map.hpp"
 #include "nav/planner_astar.hpp"
 #include "pid.hpp"
+#include "gps_filter.hpp"
 #include "imu.hpp"
 #include "serial.hpp"
 #include "slam/backend.hpp"
@@ -97,6 +98,16 @@ std::atomic<double> g_obs_right{1e9};
    after tracking was lost. */
 std::atomic<uint64_t> g_pose_seq{0};
 
+/* SLAM's newest pose and when it came, for gps_reader(): while SLAM is
+   tracking, how far it says the rover moved bounds how far the GPS position
+   may move. */
+struct SlamMotion {
+  std::mutex m;
+  double x = 0.0, y = 0.0;
+  std::chrono::steady_clock::time_point t{};
+};
+SlamMotion g_slam_motion;
+
 /* Where mapping() is taking the heading from right now, for telemetry. */
 std::atomic<const char *> g_map_heading{"none yet"};
 
@@ -110,8 +121,16 @@ struct Telemetry {
   float cmd_angular = 0.0f; // rad/s
   uint64_t cmds_sent = 0;
   bool cmd_ok = true;       // did that write succeed
-  struct tarzan::geodetic fix {};
+  struct tarzan::geodetic fix {}; // filtered (gps_reader), else as read
   bool fix_valid = false;
+  struct tarzan::geodetic raw_fix {}; // the newest fix as the board sent it
+  double gps_wander = -1.0; // m the raw fixes wander while still, -1 unknown
+  const char *gps_motion = "unfiltered"; // what bounds the GPS motion
+  /* Distance the drive commands have asked for, m: the integral of
+     |linear| over time. gps_reader() bounds GPS motion with it when SLAM is
+     not tracking. */
+  double cmd_odom_m = 0.0;
+  std::chrono::steady_clock::time_point cmd_t{}; // last command write
   double wp_lat = 0.0, wp_lon = 0.0;
   int wp_type = -1;
   bool wp_valid = false;
@@ -178,6 +197,14 @@ serial::Error drive_write(boost::asio::serial_port *s,
   const serial::Error err =
       serial::write_msg<struct tarzan::tarzan_msg>(s, msg, len);
   std::lock_guard<std::mutex> lk(g_tele.m);
+  /* The previous command was in force until now; over half a second
+     without a write the Tarzan has stopped on its own timeout. */
+  const auto now = std::chrono::steady_clock::now();
+  if (g_tele.cmd_t != std::chrono::steady_clock::time_point{})
+    g_tele.cmd_odom_m +=
+        std::abs(g_tele.cmd_linear) *
+        std::min(0.5, std::chrono::duration<double>(now - g_tele.cmd_t).count());
+  g_tele.cmd_t = now;
   g_tele.cmd_linear = msg.cmd.linear_x;
   g_tele.cmd_angular = msg.cmd.angular_z;
   g_tele.cmds_sent++;
@@ -220,13 +247,15 @@ void tele_fix(const struct tarzan::geodetic &f) {
 }
 
 /* ---- GPS navigation shared state (FSM-over-GPS) ---------------------------
-   A background reader keeps the newest, glitch-filtered fix, so plan() and
+   A background reader keeps the newest filtered fix (once glitch-filtered
+   only; now bounded by how far the rover can have moved), so plan() and
    traverse() never block on the serial read and the drive command stream stays
    smooth at 10 Hz. Separate read/write mutexes mean the reader and the drive
    writes do not contend. */
 struct GpsShared {
   std::mutex m;
-  struct tarzan::geodetic fix {};
+  struct tarzan::geodetic fix {}; // filtered: what navigation uses
+  struct tarzan::geodetic raw {}; // the newest fix as read, for Rerun
   bool valid = false;
 };
 GpsShared g_gps;
@@ -252,14 +281,22 @@ static double geo_bearing_deg(double lat1, double lon1, double lat2,
   return b;
 }
 
-/* Reads the Tarzan's GPS continuously, drops glitch fixes (jumps implying
-   faster than the rover can move), and publishes the newest good one to
-   g_gps. Runs for the life of the mission in --gps_nav mode. */
+/* Reads the Tarzan's GPS continuously and publishes a filtered position to
+   g_gps; include/gps_filter.hpp has the why. Before each fix it works out
+   how far the rover can have moved since the last one: SLAM's displacement
+   while SLAM has a fresh pose (on 2026-12-04 SLAM saw the rover stand still
+   while the commands asked for 0.5 m/s), else the distance the drive
+   commands asked for -- and never more than --max_motor allows. This used to
+   drop only jumps faster than 2 m/s + 8 m, which every fix of a stationary
+   rover's ~0.7 m/s GPS drift passed. Runs for the life of the mission in
+   --gps_nav mode. */
 auto gps_reader(boost::asio::serial_port *serial) -> void {
-  struct tarzan::geodetic last {};
-  bool have_last = false;
-  auto last_t = std::chrono::steady_clock::now();
-  int rejects = 0;
+  gps::Filter filter;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto prev_t = t0;
+  double prev_odom = 0.0, prev_sx = 0.0, prev_sy = 0.0;
+  bool prev_slam = false;
+  auto last_warn = std::chrono::steady_clock::time_point{};
   while (g_running) {
     struct tarzan::base_station_msg wire {};
     if (board_read(
@@ -269,21 +306,66 @@ auto gps_reader(boost::asio::serial_port *serial) -> void {
     if (!tarzan::has_fix(f))
       continue;
     const auto now = std::chrono::steady_clock::now();
-    if (have_last) {
-      const double dt = std::chrono::duration<double>(now - last_t).count();
-      const double jump = geo_dist_m(last.lat, last.lon, f.lat, f.lon);
-      if (jump > 2.0 * dt + 8.0 && rejects < 8) { // glitch
-        rejects++;
-        continue;
-      }
+    const double dt = std::chrono::duration<double>(now - prev_t).count();
+    prev_t = now;
+
+    double sx, sy;
+    bool slam_fresh;
+    {
+      std::lock_guard<std::mutex> lk(g_slam_motion.m);
+      sx = g_slam_motion.x;
+      sy = g_slam_motion.y;
+      slam_fresh = g_slam_motion.t != std::chrono::steady_clock::time_point{} &&
+                   now - g_slam_motion.t < std::chrono::milliseconds(500);
     }
-    rejects = 0;
-    last = f;
-    last_t = now;
-    have_last = true;
-    tele_fix(f);
+    double odom;
+    {
+      std::lock_guard<std::mutex> lk(g_tele.m);
+      odom = g_tele.cmd_odom_m;
+    }
+    double moved;
+    const char *source;
+    if (slam_fresh && prev_slam) {
+      /* 5 cm of SLAM jitter is not motion. */
+      moved = std::max(0.0, std::hypot(sx - prev_sx, sy - prev_sy) - 0.05) * 1.2;
+      source = "SLAM";
+    } else {
+      moved = (odom - prev_odom) * 1.2;
+      source = "drive commands (SLAM not tracking)";
+    }
+    /* A SLAM reset or relocalisation jumps its pose; the rover cannot. */
+    moved = std::min(moved, g_max_motor.load() * dt * 1.5 + 0.5);
+    prev_slam = slam_fresh;
+    prev_sx = sx;
+    prev_sy = sy;
+    prev_odom = odom;
+
+    const auto r = filter.update(
+        f.lat, f.lon, std::chrono::duration<double>(now - t0).count(), moved);
+    struct tarzan::geodetic est = f;
+    est.lat = filter.lat();
+    est.lon = filter.lon();
+    if (r == gps::Filter::Result::Resynced)
+      spdlog::warn("GPS: a minute of fixes agree on a new place {:.0f} m away; "
+                   "moving the position there", geo_dist_m(f.lat, f.lon,
+                                                            est.lat, est.lon));
+    else if (r == gps::Filter::Result::Rejected &&
+             now - last_warn > std::chrono::seconds(5)) {
+      last_warn = now;
+      spdlog::warn("GPS: ignoring a fix {:.0f} m from where the rover can be",
+                   geo_dist_m(f.lat, f.lon, est.lat, est.lon));
+    }
+    {
+      std::lock_guard<std::mutex> lk(g_tele.m);
+      g_tele.fix = est;
+      g_tele.fix_valid = true;
+      g_tele.raw_fix = f;
+      g_tele.gps_wander = filter.stillWander();
+      g_tele.gps_motion = source;
+    }
     std::lock_guard<std::mutex> lk(g_gps.m);
-    g_gps.fix = f;
+    g_gps.fix = est;
+    g_gps.raw = f;
     g_gps.valid = true;
   }
 }
@@ -460,6 +542,12 @@ auto localize(slam::Backend &backend,
       pose = slam::baseFromCamera(pose, camera_mount[0], camera_mount[1]);
       poseState.set(pose);
       g_pose_seq.fetch_add(1);
+      {
+        std::lock_guard<std::mutex> lk(g_slam_motion.m);
+        g_slam_motion.x = pose.x;
+        g_slam_motion.y = pose.y;
+        g_slam_motion.t = std::chrono::steady_clock::now();
+      }
 
       std::string coordinates =
           std::format("x: {} y: {} yaw: {}", pose.x, pose.y, pose.yaw);
@@ -1022,12 +1110,13 @@ public:
         return TraverseResult::REPLAN_TIMEOUT; // FSM re-plans and resumes
       }
 
-      struct tarzan::geodetic fix;
+      struct tarzan::geodetic fix, raw;
       bool have;
       {
         std::lock_guard<std::mutex> lk(g_gps.m);
         have = g_gps.valid;
         fix = g_gps.fix;
+        raw = g_gps.raw;
       }
       if (!have) {
         stop_motors();
@@ -1108,6 +1197,15 @@ public:
                     .with_radii({0.4f})
                     .with_colors({rerun::Color(0, 128, 255)}));
         rec.log("map/track", rerun::LineStrips2D(rerun::LineStrip2D(gps_track_)));
+        /* The fixes as the board sent them, faint: the track above is the
+           filtered position (gps_reader). Drawn raw, a rover standing still
+           on 2026-12-04 looked like it was driving 20 m around. */
+        gps_raw_pts_.push_back(local(raw.lat, raw.lon));
+        if (gps_raw_pts_.size() > 5000)
+          gps_raw_pts_.erase(gps_raw_pts_.begin());
+        rec.log("map/gps_raw", rerun::Points2D(gps_raw_pts_)
+                                   .with_radii({0.15f})
+                                   .with_colors({rerun::Color(150, 150, 150)}));
         rec.log("map/waypoint", rerun::Points2D({local(goal_lat, goal_lon)})
                                     .with_radii({(float)kGpsArrivalM})
                                     .with_colors({rerun::Color(0, 220, 0)}));
@@ -2045,7 +2143,8 @@ public:
   double gps_est_head_ = 0;
   bool gps_have_origin_ = false;
   double gps_org_lat_ = 0, gps_org_lon_ = 0;
-  std::vector<rerun::Position2D> gps_track_;
+  std::vector<rerun::Position2D> gps_track_;   // filtered position
+  std::vector<rerun::Position2D> gps_raw_pts_; // fixes as read
 
   /* Retry counts and search deadlines are fsm::run()'s bookkeeping now; this
      only tracks the current state so aborts can name where they happened. */
@@ -2533,6 +2632,9 @@ int main(int argc, char *argv[]) {
           t.cmd_ok = g_tele.cmd_ok;
           t.fix = g_tele.fix;
           t.fix_valid = g_tele.fix_valid;
+          t.raw_fix = g_tele.raw_fix;
+          t.gps_wander = g_tele.gps_wander;
+          t.gps_motion = g_tele.gps_motion;
           t.wp_lat = g_tele.wp_lat;
           t.wp_lon = g_tele.wp_lon;
           t.wp_type = g_tele.wp_type;
@@ -2571,6 +2673,19 @@ int main(int argc, char *argv[]) {
                                       t.fix.lat, t.fix.lon, t.fix.alt,
                                       t.fix.head)
                         : std::string("no fix yet");
+        /* gps_reader's filter: how far the raw fix is from the position
+           used, what bounds the motion, and whether the GPS can be trusted
+           -- how far its fixes wander while the rover stands still. */
+        if (t.fix_valid && std::string_view(t.gps_motion) != "unfiltered") {
+          gps_text += std::format(
+              "\n            filtered; raw fix {:.1f} m off; motion from {}",
+              geo_dist_m(t.fix.lat, t.fix.lon, t.raw_fix.lat, t.raw_fix.lon),
+              t.gps_motion);
+          if (t.gps_wander >= 0.0)
+            gps_text += std::format(
+                "\n            {}raw fixes wander {:.1f} m while standing still",
+                t.gps_wander > 5.0 ? "GPS UNRELIABLE: " : "", t.gps_wander);
+        }
         std::string wp_text = "none loaded";
         if (t.wp_valid) {
           static const char *kTypes[] = {"gps", "aruco", "object"};
