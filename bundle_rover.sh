@@ -35,6 +35,9 @@ RERUN_VENV="${RERUN_VENV:-$HOME/venv}"
 BINS="mario serial_test slam_test fsm_test serial_frame_test nav_test mapping_test planner_test rs_nav_view"
 
 [[ -x "$BUILD/mario" ]] || { echo "!! $BUILD/mario not built" >&2; exit 1; }
+[[ -f "$BUILD/BUILD_INFO" && ! "$BUILD/mario" -nt "$BUILD/BUILD_INFO" ]] || {
+  echo "!! $BUILD/BUILD_INFO missing or older than mario: rebuild mario so it" \
+       "records which commit it is (tools/build_stamp.sh)" >&2; exit 1; }
 RERUN_BIN="$(find "$RERUN_VENV/lib" -path '*rerun_cli/rerun' -type f 2>/dev/null | head -1)"
 [[ -n "$RERUN_BIN" ]] || { echo "!! no rerun viewer under $RERUN_VENV (pip install rerun-sdk)" >&2; exit 1; }
 
@@ -81,6 +84,10 @@ done
 
 # The viewer is a static Rust binary needing only glibc 2.28; it runs as is.
 cp "$RERUN_BIN" "$OUT/rerun"
+
+# Last, after strip rewrote the binaries: rover_launch.sh rejects a stamp
+# older than the binary it describes.
+cp "$BUILD/BUILD_INFO" "$OUT/BUILD_INFO"
 
 cat > "$OUT/README" <<README
 mario-lp -- mario built for the rover, packed with every library it needs,

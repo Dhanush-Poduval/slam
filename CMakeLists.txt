@@ -246,3 +246,12 @@ target_link_libraries(
           nav_map
           nav_planner
           pid)
+
+# BUILD_INFO next to mario: the commit it was built from and whether the
+# commits the rover must carry are in it. Runs after every successful build
+# of mario; rover_launch.sh refuses a build whose BUILD_INFO lists any missing.
+add_custom_command(
+  TARGET mario POST_BUILD
+  COMMAND ${CMAKE_SOURCE_DIR}/tools/build_stamp.sh
+          ${CMAKE_BINARY_DIR}/BUILD_INFO ${CMAKE_SOURCE_DIR}
+  VERBATIM)

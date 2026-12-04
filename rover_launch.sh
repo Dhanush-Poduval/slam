@@ -51,6 +51,40 @@ if [[ -z "${MARIO_BIN:-}" ]]; then
 fi
 [[ -x "$MARIO_BIN" ]] || { echo "!! no mario at $MARIO_BIN" >&2; exit 1; }
 
+# Say which code this is, and refuse a build missing a required commit
+# (tools/build_stamp.sh, written by every build of mario and carried in the
+# bundle). On 2026-12-04 the team test ran a build without the merge of
+# Dhanush-Poduval/slam and nothing on the rover said so.
+# SKIP_BUILD_CHECK=1 runs it anyway, loudly.
+BIN_DIR="$(dirname "$(readlink -f "$MARIO_BIN")")"
+BUILD_INFO=""
+for f in "$BIN_DIR/BUILD_INFO" "$BIN_DIR/../BUILD_INFO"; do
+  [[ -f "$f" ]] && { BUILD_INFO="$f"; break; }
+done
+if [[ -z "$BUILD_INFO" ]]; then
+  build_problem="no BUILD_INFO next to $MARIO_BIN: this build does not say which commit it is"
+elif real_bin="$(readlink -f "$MARIO_BIN")"
+     [[ -x "$BIN_DIR/../libexec/mario" ]] && real_bin="$BIN_DIR/../libexec/mario"
+     [[ "$real_bin" -nt "$BUILD_INFO" ]]; then
+  build_problem="$MARIO_BIN is newer than its BUILD_INFO: the stamp does not describe it"
+else
+  echo ">> build:"; sed 's/^/     /' "$BUILD_INFO"
+  missing="$(sed -n 's/^missing=//p' "$BUILD_INFO")"
+  build_problem=""
+  [[ "$missing" == "none" ]] || build_problem="this build is missing: $missing"
+  grep -q '^uncommitted=no' "$BUILD_INFO" ||
+    echo ">> note: built with uncommitted changes (listed above)"
+fi
+if [[ -n "$build_problem" ]]; then
+  if [[ "${SKIP_BUILD_CHECK:-0}" == 1 ]]; then
+    echo "!! SKIP_BUILD_CHECK=1: running anyway, but $build_problem" >&2
+  else
+    echo "!! $build_problem" >&2
+    echo "   Merge it into the branch, rebuild (and ./bundle_rover.sh +" \
+         "./deploy_rover.sh for the LattePanda). SKIP_BUILD_CHECK=1 overrides." >&2
+    exit 1
+  fi
+fi
 [[ -f "$WAYPOINTS" ]] || { echo "!! no waypoint file $WAYPOINTS" >&2; exit 1; }
 [[ -f "$HERE/orb_vocab.fbow" ]] || {
   echo "!! $HERE/orb_vocab.fbow missing (gitignored: copy it from the laptop)" >&2
