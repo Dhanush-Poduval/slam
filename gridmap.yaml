@@ -12,14 +12,8 @@ grid_map:
 
 filters:
   min_filtering_points: 100
-  # cloud is in slam frame here, so limits cover the whole map
+  # cloud is in slam frame here, map size already limits x and y
   passthrough_filter:
-    x:
-      min_limit: -10.0
-      max_limit: 10.0
-    y:
-      min_limit: -10.0
-      max_limit: 10.0
     z:
       min_limit: -2.0
       max_limit: 2.0

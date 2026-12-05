@@ -287,6 +287,15 @@ void log_gridmap(navContext *ctx, const rerun::RecordingStream &rec) {
 ob::PathPtr get_path(nav::navContext *ctx, ob::ScopedState<> &start,
                      ob::ScopedState<> &goal) {
 
+  // planner bounds follow the map
+  grid_map::Position centre = ctx->map->getPosition();
+  ob::RealVectorBounds bounds(2);
+  bounds.setLow(0, centre.x() - ctx->params.grid_map_dim[0] / 2);
+  bounds.setHigh(0, centre.x() + ctx->params.grid_map_dim[0] / 2);
+  bounds.setLow(1, centre.y() - ctx->params.grid_map_dim[1] / 2);
+  bounds.setHigh(1, centre.y() + ctx->params.grid_map_dim[1] / 2);
+  ctx->space->as<ob::RealVectorStateSpace>()->setBounds(bounds);
+
   // set start and goal states in problem definition
   ctx->pdef->setStartAndGoalStates(start, goal);
 

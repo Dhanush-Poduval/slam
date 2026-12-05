@@ -288,6 +288,10 @@ void mapping(nav::navContext *nav_ctx,
     // planner reads the map, lock while writing it
     std::lock_guard<std::mutex> lock(map_sync.mtx);
 
+    // keep map centred on rover
+    nav_ctx->map->move(grid_map::Position(pose.x, pose.y));
+    nav_ctx->map->convertToDefaultStartIndex();
+
     // process grid map layer
     nav::processGridMapCells(nav_ctx, cloud);
 
@@ -370,7 +374,7 @@ private:
         utils::normalize_angle(target_angle_global - rover_angle_global);
 
     double local_goal_dist =
-        std::min(total_distance, (double)nav_ctx->params.grid_map_dim[1] / 2);
+        std::min(total_distance, (double)nav_ctx->params.grid_map_dim[1] / 2 - 1.0);
 
     // claculating target (x, y) relative to rover
     double target_x = local_goal_dist * std::cos(relative_angle);
