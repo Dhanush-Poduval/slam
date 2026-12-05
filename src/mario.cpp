@@ -6,6 +6,8 @@
 #include <ctime>
 #include <format>
 #include <fstream>
+#include <queue>
+#include <sstream>
 #include <iterator>
 #include <librealsense2/h/rs_sensor.h>
 #include <librealsense2/h/rs_types.h>
@@ -19,6 +21,8 @@
 #include <ompl/base/spaces/RealVectorStateSpace.h>
 #include <ompl/geometric/PathGeometric.h>
 #include <opencv2/core/check.hpp>
+#include <poll.h>
+#include <unistd.h>
 #include <opencv2/opencv.hpp>
 #include <pcl/common/transforms.h>
 #include <pcl/impl/point_types.hpp>
@@ -266,9 +270,54 @@ void mapping(nav::navContext *nav_ctx,
   }
 }
 
+/* gps packet as sent by tarzan firmware */
+struct tarzan_gps_msg {
+  int64_t latitude;  // deg * 1e9
+  int64_t longitude; // deg * 1e9
+  int32_t altitude;  // mm
+  int32_t bearing;   // deg * 1e5
+  uint32_t crc;
+};
+constexpr size_t TARZAN_GPS_MSG_LEN = sizeof(tarzan_gps_msg) + 2;
+
 /* state to navigate to gps coordinate */
 class StateMachine {
 private:
+  // newest gps fix from tarzan, false if nothing valid within 2s
+  bool read_gps(struct tarzan::geodetic &gps) {
+    std::vector<uint8_t> frame;
+    bool found = false;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+      struct pollfd pfd = {serial->native_handle(), POLLIN, 0};
+      if (::poll(&pfd, 1, found ? 0 : 100) <= 0) {
+        if (found)
+          return true; // no more backlog, keep newest
+        continue;
+      }
+      uint8_t byte;
+      if (::read(serial->native_handle(), &byte, 1) != 1)
+        continue;
+      if (byte != 0x00) {
+        frame.push_back(byte);
+        continue;
+      }
+      tarzan_gps_msg msg;
+      if (frame.size() == TARZAN_GPS_MSG_LEN - 1 &&
+          cobs_decode(&msg, sizeof(msg), frame.data(), frame.size()).status ==
+              COBS_DECODE_OK &&
+          msg.latitude != 0 && msg.longitude != 0) {
+        gps.lat = msg.latitude / 1e9;
+        gps.lon = msg.longitude / 1e9;
+        gps.alt = msg.altitude / 1000.0;
+        gps.head = msg.bearing / 1e5;
+        found = true;
+      }
+      frame.clear();
+    }
+    return found;
+  }
+
   std::tuple<float, float> get_local_goal(struct tarzan::geodetic &current_gps,
                                           double target_latitude,
                                           double target_longitude,
@@ -401,11 +450,9 @@ public:
     }
 
     // get current gps coordinates
-    struct tarzan::geodetic_msg geo_msg;
-    serial::Error err = serial::read_msg<struct tarzan::geodetic_msg>(
-        serial, &geo_msg, tarzan::GEODETIC_MSG_LEN);
-    if (err == serial::AsioReadError || err == serial::CobsDecodeError) {
-      spdlog::error(serial::get_error(err));
+    struct tarzan::geodetic gps;
+    if (!read_gps(gps)) {
+      spdlog::error("State Machine : No gps fix from tarzan");
       return 0;
     }
 
@@ -413,13 +460,13 @@ public:
     // difference in target and current gps coordiantes
     double target_latitude = target_gnss.front().first;
     double target_longitude = target_gnss.front().second;
-    double dLat = DEG2RAD(target_latitude - geo_msg.geo_data.lat);
-    double dLon = DEG2RAD(target_longitude - geo_msg.geo_data.lon);
+    double dLat = DEG2RAD(target_latitude - gps.lat);
+    double dLon = DEG2RAD(target_longitude - gps.lon);
     target_gnss.pop();
 
     // Equirectangular approximation for distances
     double x_east =
-        dLon * std::cos(DEG2RAD(geo_msg.geo_data.lat)) * EARTH_RADIUS;
+        dLon * std::cos(DEG2RAD(gps.lat)) * EARTH_RADIUS;
     double y_north = dLat * EARTH_RADIUS;
 
     // calcaulte total distance
@@ -432,7 +479,7 @@ public:
     /* --- */
 
     // get local goal coordinates
-    std::tuple goal_coords = get_local_goal(geo_msg.geo_data, target_latitude,
+    std::tuple goal_coords = get_local_goal(gps, target_latitude,
                                             target_longitude, pose);
 
     // set start and goal state
@@ -474,7 +521,7 @@ int main(int argc, char *argv[]) {
       "gridmap parameters file")("p", po::value<double>(), "proportional gain")(
       "i", po::value<double>(), "integral gain")("d", po::value<double>(),
                                                  "differential gain")(
-      "gnss", po::value<double>(), "file path of gnss targets")(
+      "gnss", po::value<std::string>(), "file path of gnss targets")(
       "linear", po::value<float>(), "max linear velocity")(
       "angular", po::value<float>(), "max angular velcoity");
 
@@ -525,11 +572,6 @@ int main(int argc, char *argv[]) {
   struct control::Pid *pid_ctx;
   pid_ctx = control::initPid(vm["p"].as<double>(), vm["i"].as<double>(),
                              vm["d"].as<double>());
-
-  /* state machine vars*/
-  StateMachine sm(
-      nav_ctx, pid_ctx, serial, poseQueue,
-      tarzan::DiffDriveTwist(vm["l"].as<float>(), vm["a"].as<float>()));
 
   /* CONFIGURING PERIPHERALS */
   spdlog::info("Configuring Rover Peripherals...");
@@ -600,23 +642,30 @@ int main(int argc, char *argv[]) {
                              realsense_config);
 
   /* CONFIGURING STATES */
-  // read gnss coordinates from file
+  // read gnss coordinates from file, "lat lon" per line
+  std::queue<std::pair<double, double>> target_gnss;
   std::ifstream gnss_file(vm["gnss"].as<std::string>());
-  try {
-    std::string gnss_str;
-    std::queue<std::pair<double, double>> target_gnss;
-    while (getline(gnss_file, gnss_str)) {
-      std::pair<double, double> gnss;
-      size_t pos = gnss_str.find(" ");
-      gnss.first = std::stgnss_str.substr(0, pos);
-      gnss.second
-    }
-    gnss_file.close();
+  std::string gnss_str;
+  while (getline(gnss_file, gnss_str)) {
+    std::istringstream line(gnss_str);
+    std::pair<double, double> gnss;
+    if (line >> gnss.first >> gnss.second)
+      target_gnss.push(gnss);
   }
-  sm.navGPS(std::queue<std::pair<double, double>> target_gnss)
+  gnss_file.close();
+  spdlog::info("Loaded {} gnss targets", target_gnss.size());
 
-      /* CONFIGURING TASK-GRAPH */
-      navGPS.precede(navGPS);
+  /* state machine vars*/
+  tarzan::DiffDriveTwist drive_cmd{vm["linear"].as<float>(),
+                                   vm["angular"].as<float>()};
+  StateMachine sm(nav_ctx, pid_ctx, serial, poseQueue, drive_cmd);
+
+  /* CONFIGURING TASK-GRAPH */
+  auto navGPS = taskflow.emplace([&]() { return sm.navGPS(target_gnss); })
+                    .name("navGPS");
+  auto done = taskflow.emplace([]() { spdlog::info("State Machine: done"); })
+                  .name("done");
+  navGPS.precede(navGPS, done);
 
   /* EXECUTING THREAD & TASK-GRAPH */
   try {
