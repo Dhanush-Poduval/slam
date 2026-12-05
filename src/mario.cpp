@@ -239,6 +239,14 @@ void mapping(nav::navContext *nav_ctx,
     if (!result_pointcloud.has_value())
       continue;
 
+    // mapping is slower than camera, skip to newest cloud
+    std::vector<zmq::message_t> newer_msg;
+    while (zmq::recv_multipart(sub, std::back_inserter(newer_msg),
+                               zmq::recv_flags::dontwait)) {
+      pointcloud_msg = std::move(newer_msg);
+      newer_msg.clear();
+    }
+
     points_buffer.resize(pointcloud_msg[1].size() / sizeof(float));
     std::memcpy(points_buffer.data(), pointcloud_msg[1].data(),
                 pointcloud_msg[1].size());
@@ -255,6 +263,8 @@ void mapping(nav::navContext *nav_ctx,
       cloud->points[i].x = points_buffer[3 * i];
       cloud->points[i].y = points_buffer[3 * i + 1];
       cloud->points[i].z = points_buffer[3 * i + 2];
+      if (cloud->points[i].z == 0) // no depth
+        cloud->points[i].z = std::numeric_limits<float>::quiet_NaN();
     }
 
     if (!latest_pose(poseQueue, pose)) {
