@@ -63,6 +63,19 @@ struct mapReadySignal {
   bool flag = false;
 } map_sync;
 
+// newest pose in queue, waits up to 1s for one
+bool latest_pose(utils::SafeQueue<struct slam::slamPose> &queue,
+                 struct slam::slamPose &pose) {
+  bool found = false;
+  for (int i = 0; i < 100 && !found; i++) {
+    while (queue.consume(pose))
+      found = true;
+    if (!found)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  return found;
+}
+
 /* function to capture & publish realsense frames */
 void capture_frame(struct utils::rs_handler *rs_ptr, zmq::socket_t &pub) {
 
@@ -244,7 +257,7 @@ void mapping(nav::navContext *nav_ctx,
       cloud->points[i].z = points_buffer[3 * i + 2];
     }
 
-    if (!poseQueue.consume(pose)) {
+    if (!latest_pose(poseQueue, pose)) {
       spdlog::error("GridMap : Unable to fetch data from Pose Queue");
       continue;
     }
@@ -380,7 +393,7 @@ private:
     while (state_idx < states.size()) {
       // get current pose
       slam::slamPose pose;
-      if (!poseQueue.consume(pose)) {
+      if (!latest_pose(poseQueue, pose)) {
         spdlog::error("State Machine : Unable to fetch data from Pose Queue");
         continue;
       }
@@ -495,7 +508,7 @@ public:
 
     // get current pose
     slam::slamPose pose;
-    if (!poseQueue.consume(pose)) {
+    if (!latest_pose(poseQueue, pose)) {
       spdlog::error("State Machine : Unable to fetch data from Pose Queue");
       return 0;
     }
