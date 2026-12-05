@@ -1,0 +1,30 @@
+# Gridmap and planner params, read by nav::loadParameters
+
+grid_map:
+  x: 20.0
+  y: 20.0
+  resolution: 0.1
+  min_grid_points: 100
+  pos_obstacle_threshold: 0.25
+  neg_obstacle_threshold: -0.25
+
+filters:
+  min_filtering_points: 100
+  # cloud is in slam frame here, so limits cover the whole map
+  passthrough_filter:
+    x:
+      min_limit: -10.0
+      max_limit: 10.0
+    y:
+      min_limit: -10.0
+      max_limit: 10.0
+    z:
+      min_limit: -2.0
+      max_limit: 2.0
+  voxel_size:
+    x: 0.05
+    y: 0.05
+    z: 0.05
+
+planner:
+  time_to_solve: 1.0
