@@ -285,6 +285,9 @@ void mapping(nav::navContext *nav_ctx,
     // filter point cloud
     nav::preProcessPointCloud(nav_ctx, cloud, T_pc.matrix());
 
+    // planner reads the map, lock while writing it
+    std::lock_guard<std::mutex> lock(map_sync.mtx);
+
     // process grid map layer
     nav::processGridMapCells(nav_ctx, cloud);
 
@@ -292,7 +295,6 @@ void mapping(nav::navContext *nav_ctx,
     nav::log_gridmap(nav_ctx, rec);
 
     // notify map is ready
-    std::lock_guard<std::mutex> lock(map_sync.mtx);
     map_sync.flag = true;
     map_sync.cv.notify_all();
   }
@@ -568,7 +570,11 @@ public:
         get<1>(goal_coords);
 
     // get path to local goal
-    ob::PathPtr path = nav::get_path(nav_ctx, start, goal);
+    ob::PathPtr path;
+    {
+      std::lock_guard<std::mutex> lock(map_sync.mtx);
+      path = nav::get_path(nav_ctx, start, goal);
+    }
 
     // traverse path to local goal
     traverse_path(path);
