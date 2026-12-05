@@ -137,6 +137,7 @@ void preProcessPointCloud(navContext *ctx,
         "Skipping filters: Pointcloud size ({}) is below minimum "
         "threshold ({})",
         transformed_cloud->size(), ctx->params.min_filtering_points));
+    *rawInputCloud = *transformed_cloud;
     return;
   }
 
@@ -158,6 +159,7 @@ void preProcessPointCloud(navContext *ctx,
                            ctx->params.voxel_leaf_size[1],
                            ctx->params.voxel_leaf_size[2]);
   voxel_filter.filter(*transformed_cloud);
+  *rawInputCloud = *transformed_cloud;
 
   spdlog::info(
       std::format("After filtering: {} points", transformed_cloud->size()));
