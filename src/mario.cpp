@@ -340,15 +340,17 @@ private:
         utils::normalize_angle(target_angle_global - rover_angle_global);
 
     double local_goal_dist =
-        std::min(total_distance, (double)nav_ctx->params.grid_map_dim[1]);
+        std::min(total_distance, (double)nav_ctx->params.grid_map_dim[1] / 2);
 
     // claculating target (x, y) relative to rover
     double target_x = local_goal_dist * std::cos(relative_angle);
-    double target_y = local_goal_dist * std::cos(relative_angle);
+    double target_y = local_goal_dist * std::sin(relative_angle);
 
     // transformaing target to local goal
-    float local_goal_x = pose.x + (target_x * std::cos(pose.yaw));
-    float local_goal_y = pose.y + (target_y * std::cos(pose.yaw));
+    float local_goal_x = pose.x + (target_x * std::cos(pose.yaw)) -
+                         (target_y * std::sin(pose.yaw));
+    float local_goal_y = pose.y + (target_x * std::sin(pose.yaw)) +
+                         (target_y * std::cos(pose.yaw));
 
     return std::make_tuple(local_goal_x, local_goal_y);
   }
@@ -369,6 +371,7 @@ private:
     // traverse states
     int state_idx = 1;
     double linear_x = drive_cmd.linear_x, angular_z = drive_cmd.angular_z;
+    const double max_angular = drive_cmd.angular_z;
     while (state_idx < states.size()) {
       // get current pose
       slam::slamPose pose;
@@ -406,7 +409,7 @@ private:
       else
         angular_z = std::clamp(
             control::computeCommand(pid_ctx, angular_error, now - previous),
-            (angular_z * -1), angular_z);
+            -max_angular, max_angular);
       previous = now;
 
       // write drive cmd
@@ -414,7 +417,7 @@ private:
       serial::Error err = serial::write_msg<struct tarzan::tarzan_msg>(
           serial, msg, tarzan::TARZAN_MSG_LEN);
       if (err == serial::Error::WriteSuccess)
-        spdlog::error("State Machine: writing drive cmd");
+        spdlog::debug("State Machine: writing drive cmd");
       else
         spdlog::error(std::format("State Machine: {}", serial::get_error(err)));
     }
