@@ -216,8 +216,9 @@ void mapping(nav::navContext *nav_ctx,
       new pcl::PointCloud<pcl::PointXYZ>());
   Eigen::Affine3d T_pc;
 
-  while (!map_sync.flag) {
+  while (true) {
 
+    pointcloud_msg.clear();
     result_pointcloud =
         zmq::recv_multipart(sub, std::back_inserter(pointcloud_msg));
 
@@ -237,10 +238,10 @@ void mapping(nav::navContext *nav_ctx,
     cloud->is_dense = false;
     cloud->points.resize(buffer_size);
 
-    for (auto i = 0; i < buffer_size; i += 3) {
-      cloud->points[i].x = points_buffer[i];
-      cloud->points[i].y = points_buffer[i + 1];
-      cloud->points[i].z = points_buffer[i + 2];
+    for (auto i = 0; i < buffer_size; i++) {
+      cloud->points[i].x = points_buffer[3 * i];
+      cloud->points[i].y = points_buffer[3 * i + 1];
+      cloud->points[i].z = points_buffer[3 * i + 2];
     }
 
     if (!poseQueue.consume(pose)) {
