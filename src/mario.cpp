@@ -252,8 +252,12 @@ void mapping(nav::navContext *nav_ctx,
     /* transformation for pointcloud :-
     rotation to base link (FLU)
     translation to slam origin */
-    T_pc.translation() = Eigen::Vector3d(pose.x, pose.y, pose.z);
-    T_pc.linear() = utils::T_camera_base.block<3, 3>(0, 0);
+    // camera height instead of slam z, so ground sits at 0
+    T_pc.translation() =
+        Eigen::Vector3d(pose.x, pose.y, nav_ctx->params.camera_height);
+    T_pc.linear() =
+        Eigen::AngleAxisd(pose.yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix() *
+        utils::T_camera_base.block<3, 3>(0, 0);
 
     // filter point cloud
     nav::preProcessPointCloud(nav_ctx, cloud, T_pc.matrix());

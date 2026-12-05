@@ -7,6 +7,8 @@ grid_map:
   min_grid_points: 100
   pos_obstacle_threshold: 0.25
   neg_obstacle_threshold: -0.25
+  # measure on the rover, ground to camera
+  camera_height: 0.62
 
 filters:
   min_filtering_points: 100

@@ -82,6 +82,7 @@ parameters loadParameters(const std::string &filename) {
     params.min_grid_points = gm["min_grid_points"].as<int>();
     params.occupancy_threshold[0] = gm["pos_obstacle_threshold"].as<float>();
     params.occupancy_threshold[1] = gm["neg_obstacle_threshold"].as<float>();
+    params.camera_height = gm["camera_height"].as<float>();
   }
 
   // Parse Filters

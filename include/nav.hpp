@@ -28,6 +28,7 @@ struct parameters {
   float grid_map_dim[2];
   float grid_map_res;
   float occupancy_threshold[2];
+  float camera_height;
   std::string layer_name;
   std::string frame_id;
   std::map<std::string, std::array<float, 2>> pass_filter;
