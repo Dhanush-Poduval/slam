@@ -6,6 +6,8 @@
 #include <ctime>
 #include <format>
 #include <fstream>
+#include <queue>
+#include <sstream>
 #include <iterator>
 #include <librealsense2/h/rs_sensor.h>
 #include <librealsense2/h/rs_types.h>
@@ -474,7 +476,7 @@ int main(int argc, char *argv[]) {
       "gridmap parameters file")("p", po::value<double>(), "proportional gain")(
       "i", po::value<double>(), "integral gain")("d", po::value<double>(),
                                                  "differential gain")(
-      "gnss", po::value<double>(), "file path of gnss targets")(
+      "gnss", po::value<std::string>(), "file path of gnss targets")(
       "linear", po::value<float>(), "max linear velocity")(
       "angular", po::value<float>(), "max angular velcoity");
 
@@ -525,11 +527,6 @@ int main(int argc, char *argv[]) {
   struct control::Pid *pid_ctx;
   pid_ctx = control::initPid(vm["p"].as<double>(), vm["i"].as<double>(),
                              vm["d"].as<double>());
-
-  /* state machine vars*/
-  StateMachine sm(
-      nav_ctx, pid_ctx, serial, poseQueue,
-      tarzan::DiffDriveTwist(vm["l"].as<float>(), vm["a"].as<float>()));
 
   /* CONFIGURING PERIPHERALS */
   spdlog::info("Configuring Rover Peripherals...");
@@ -600,23 +597,30 @@ int main(int argc, char *argv[]) {
                              realsense_config);
 
   /* CONFIGURING STATES */
-  // read gnss coordinates from file
+  // read gnss coordinates from file, "lat lon" per line
+  std::queue<std::pair<double, double>> target_gnss;
   std::ifstream gnss_file(vm["gnss"].as<std::string>());
-  try {
-    std::string gnss_str;
-    std::queue<std::pair<double, double>> target_gnss;
-    while (getline(gnss_file, gnss_str)) {
-      std::pair<double, double> gnss;
-      size_t pos = gnss_str.find(" ");
-      gnss.first = std::stgnss_str.substr(0, pos);
-      gnss.second
-    }
-    gnss_file.close();
+  std::string gnss_str;
+  while (getline(gnss_file, gnss_str)) {
+    std::istringstream line(gnss_str);
+    std::pair<double, double> gnss;
+    if (line >> gnss.first >> gnss.second)
+      target_gnss.push(gnss);
   }
-  sm.navGPS(std::queue<std::pair<double, double>> target_gnss)
+  gnss_file.close();
+  spdlog::info("Loaded {} gnss targets", target_gnss.size());
 
-      /* CONFIGURING TASK-GRAPH */
-      navGPS.precede(navGPS);
+  /* state machine vars*/
+  tarzan::DiffDriveTwist drive_cmd{vm["linear"].as<float>(),
+                                   vm["angular"].as<float>()};
+  StateMachine sm(nav_ctx, pid_ctx, serial, poseQueue, drive_cmd);
+
+  /* CONFIGURING TASK-GRAPH */
+  auto navGPS = taskflow.emplace([&]() { return sm.navGPS(target_gnss); })
+                    .name("navGPS");
+  auto done = taskflow.emplace([]() { spdlog::info("State Machine: done"); })
+                  .name("done");
+  navGPS.precede(navGPS, done);
 
   /* EXECUTING THREAD & TASK-GRAPH */
   try {
