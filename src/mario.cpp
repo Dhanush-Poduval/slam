@@ -406,12 +406,17 @@ private:
     int state_idx = 1;
     double linear_x = drive_cmd.linear_x, angular_z = drive_cmd.angular_z;
     const double max_angular = drive_cmd.angular_z;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (state_idx < states.size()) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        spdlog::warn("State Machine : Path timed out");
+        break;
+      }
       // get current pose
       slam::slamPose pose;
       if (!latest_pose(poseQueue, pose)) {
         spdlog::error("State Machine : Unable to fetch data from Pose Queue");
-        continue;
+        break;
       }
 
       // claculate target distance
@@ -464,6 +469,7 @@ private:
   }
 
   int fault_count = 0;
+  int recover_count = 0;
 
 public:
   struct nav::navContext *nav_ctx;
@@ -518,7 +524,26 @@ public:
     return 0;
   }
 
-  // 0 -> navGPS again, 1 -> target reached, 2 -> fault
+  // 0 -> navGPS, 1 -> abort after 5 recoveries in a row
+  int recover() {
+    if (++recover_count > 5) {
+      stop_motors();
+      spdlog::error("State Machine : No path after 5 recoveries, aborting");
+      return 1;
+    }
+    spdlog::warn("State Machine : No path, backing up");
+    tarzan::tarzan_msg msg =
+        tarzan::get_tarzan_msg(-drive_cmd.linear_x, 0.0);
+    for (int i = 0; i < 20; i++) {
+      serial::write_msg<struct tarzan::tarzan_msg>(serial, msg,
+                                                   tarzan::TARZAN_MSG_LEN);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    stop_motors();
+    return 0;
+  }
+
+  // 0 -> navGPS again, 1 -> target reached, 2 -> fault, 3 -> recover
   int navGPS() {
     spdlog::info("State Machine : Executing navGPS");
 
@@ -580,8 +605,13 @@ public:
       path = nav::get_path(nav_ctx, start, goal);
     }
 
+    if (!path)
+      return 3;
+    recover_count = 0;
+
     // traverse path to local goal
     traverse_path(path);
+    stop_motors(); // don't keep driving while replanning
 
     spdlog::info("State Machine: Transitioning from navGPS ");
 
@@ -754,6 +784,8 @@ int main(int argc, char *argv[]) {
       taskflow.emplace([&]() { return sm.waypointReached(); })
           .name("waypointReached");
   auto fault = taskflow.emplace([&]() { return sm.fault(); }).name("fault");
+  auto recover =
+      taskflow.emplace([&]() { return sm.recover(); }).name("recover");
   auto done = taskflow.emplace([]() { spdlog::info("State Machine: done"); })
                   .name("done");
   auto abort = taskflow.emplace([]() { spdlog::error("State Machine: abort"); })
@@ -761,9 +793,10 @@ int main(int argc, char *argv[]) {
 
   waitMap.precede(loadWaypoint);
   loadWaypoint.precede(navGPS, done);
-  navGPS.precede(navGPS, waypointReached, fault);
+  navGPS.precede(navGPS, waypointReached, fault, recover);
   waypointReached.precede(loadWaypoint);
   fault.precede(navGPS, abort);
+  recover.precede(navGPS, abort);
 
   /* EXECUTING THREAD & TASK-GRAPH */
   try {
