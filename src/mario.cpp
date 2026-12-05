@@ -420,27 +420,70 @@ private:
     }
   }
 
+  void stop_motors() {
+    tarzan::tarzan_msg msg = tarzan::get_tarzan_msg(0.0, 0.0);
+    serial::write_msg<struct tarzan::tarzan_msg>(serial, msg,
+                                                 tarzan::TARZAN_MSG_LEN);
+  }
+
+  int fault_count = 0;
+
 public:
   struct nav::navContext *nav_ctx;
   struct control::Pid *pid_ctx;
   boost::asio::serial_port *serial;
   utils::SafeQueue<struct slam::slamPose> &poseQueue;
   const struct tarzan::DiffDriveTwist &drive_cmd;
+  std::queue<std::pair<double, double>> target_gnss;
 
   StateMachine(struct nav::navContext *nav, struct control::Pid *pid,
                boost::asio::serial_port *ser,
                utils::SafeQueue<struct slam::slamPose> &queue,
-               const struct tarzan::DiffDriveTwist &cmd)
+               const struct tarzan::DiffDriveTwist &cmd,
+               std::queue<std::pair<double, double>> targets)
       : nav_ctx(nav), pid_ctx(pid), serial(ser), poseQueue(queue),
-        drive_cmd(cmd) {};
+        drive_cmd(cmd), target_gnss(targets) {};
 
-  int navGPS(std::queue<std::pair<double, double>> target_gnss) {
-    spdlog::info("State Machine : Executing navGPS");
-
-    /* wait for map generation */
+  void waitMap() {
+    spdlog::info("State Machine : Waiting for map");
     std::unique_lock<std::mutex> lock(map_sync.mtx);
     map_sync.cv.wait(lock, [] { return map_sync.flag; });
-    /* --- */
+  }
+
+  // 0 -> navGPS, 1 -> no targets left
+  int loadWaypoint() {
+    if (target_gnss.empty()) {
+      spdlog::info("State Machine : All targets done");
+      return 1;
+    }
+    spdlog::info("State Machine : Target {} {}", target_gnss.front().first,
+                 target_gnss.front().second);
+    return 0;
+  }
+
+  // 0 -> loadWaypoint
+  int waypointReached() {
+    stop_motors();
+    spdlog::info("State Machine : Target reached");
+    target_gnss.pop();
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    return 0;
+  }
+
+  // 0 -> navGPS, 1 -> abort after 5 faults in a row
+  int fault() {
+    stop_motors();
+    if (++fault_count > 5) {
+      spdlog::error("State Machine : Too many faults, aborting");
+      return 1;
+    }
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    return 0;
+  }
+
+  // 0 -> navGPS again, 1 -> target reached, 2 -> fault
+  int navGPS() {
+    spdlog::info("State Machine : Executing navGPS");
 
     // get current pose
     slam::slamPose pose;
@@ -453,8 +496,9 @@ public:
     struct tarzan::geodetic gps;
     if (!read_gps(gps)) {
       spdlog::error("State Machine : No gps fix from tarzan");
-      return 0;
+      return 2;
     }
+    fault_count = 0;
 
     /* check if current coordinates are near to target */
     // difference in target and current gps coordiantes
@@ -462,7 +506,6 @@ public:
     double target_longitude = target_gnss.front().second;
     double dLat = DEG2RAD(target_latitude - gps.lat);
     double dLon = DEG2RAD(target_longitude - gps.lon);
-    target_gnss.pop();
 
     // Equirectangular approximation for distances
     double x_east =
@@ -658,14 +701,28 @@ int main(int argc, char *argv[]) {
   /* state machine vars*/
   tarzan::DiffDriveTwist drive_cmd{vm["linear"].as<float>(),
                                    vm["angular"].as<float>()};
-  StateMachine sm(nav_ctx, pid_ctx, serial, poseQueue, drive_cmd);
+  StateMachine sm(nav_ctx, pid_ctx, serial, poseQueue, drive_cmd,
+                  target_gnss);
 
   /* CONFIGURING TASK-GRAPH */
-  auto navGPS = taskflow.emplace([&]() { return sm.navGPS(target_gnss); })
-                    .name("navGPS");
+  auto waitMap = taskflow.emplace([&]() { sm.waitMap(); }).name("waitMap");
+  auto loadWaypoint =
+      taskflow.emplace([&]() { return sm.loadWaypoint(); }).name("loadWaypoint");
+  auto navGPS = taskflow.emplace([&]() { return sm.navGPS(); }).name("navGPS");
+  auto waypointReached =
+      taskflow.emplace([&]() { return sm.waypointReached(); })
+          .name("waypointReached");
+  auto fault = taskflow.emplace([&]() { return sm.fault(); }).name("fault");
   auto done = taskflow.emplace([]() { spdlog::info("State Machine: done"); })
                   .name("done");
-  navGPS.precede(navGPS, done);
+  auto abort = taskflow.emplace([]() { spdlog::error("State Machine: abort"); })
+                   .name("abort");
+
+  waitMap.precede(loadWaypoint);
+  loadWaypoint.precede(navGPS, done);
+  navGPS.precede(navGPS, waypointReached, fault);
+  waypointReached.precede(loadWaypoint);
+  fault.precede(navGPS, abort);
 
   /* EXECUTING THREAD & TASK-GRAPH */
   try {
