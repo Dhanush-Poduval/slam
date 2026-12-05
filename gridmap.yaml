@@ -30,3 +30,5 @@ filters:
 
 planner:
   time_to_solve: 1.0
+  # metres from rover centre to nearest obstacle
+  clearance: 0.6

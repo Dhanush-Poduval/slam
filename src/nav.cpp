@@ -117,6 +117,7 @@ parameters loadParameters(const std::string &filename) {
   if (config["planner"]) {
     const YAML::Node &planner = config["planner"];
     params.tts = planner["time_to_solve"].as<float>();
+    params.clearance = planner["clearance"].as<float>();
   }
 
   return params;
@@ -175,6 +176,7 @@ void processGridMapCells(navContext *ctx,
                               pointCloud->size(), ctx->params.min_grid_points));
     return;
   }
+  ctx->occupancy_list.clear();
   if (!ctx->map->exists(ctx->layer)) {
     ctx->map->add(ctx->layer, std::numeric_limits<float>::quiet_NaN());
   }
@@ -223,7 +225,7 @@ void processGridMapCells(navContext *ctx,
 
 bool ValidityChecker::isValid(const ob::State *state) const {
   return this->clearance(state) >
-         0.1; // Check obstacle clearance with 0.1m padding for safety
+         nav_ctx->params.clearance; // rover radius plus margin
 }
 
 double ValidityChecker::clearance(const ob::State *state) const {
@@ -235,20 +237,18 @@ double ValidityChecker::clearance(const ob::State *state) const {
 
   // get corresponding index of state position
   grid_map::Index index;
-  nav_ctx->map->getIndex(position, index);
+  if (!nav_ctx->map->getIndex(position, index))
+    return 0.0;
 
   // get the closest obstacle
-  grid_map::Index &closest_idx = index;
-  double min_dist;
+  double min_dist = std::numeric_limits<double>::max();
   for (auto &i : nav_ctx->occupancy_list) {
     double dist = sqrt(pow((index(0) - i(0)), 2) + pow((index(1) - i(1)), 2));
-    if (dist < min_dist) {
-      closest_idx = i;
+    if (dist < min_dist)
       min_dist = dist;
-    }
   }
-  // get elevation value for position
-  return min_dist;
+  // cells to metres
+  return min_dist * nav_ctx->params.grid_map_res;
 }
 
 void log_gridmap(navContext *ctx, const rerun::RecordingStream &rec) {
@@ -264,25 +264,24 @@ void log_gridmap(navContext *ctx, const rerun::RecordingStream &rec) {
 
     float elevation = ctx->map->at(ctx->layer, current_index);
 
-    rerun::components::Radius radii(0.5);
-
     if (elevation < ctx->params.occupancy_threshold[0] &&
         elevation > ctx->params.occupancy_threshold[1]) {
       free_position.push_back(
           rerun::Position3D(current_index(0), current_index(1), 0));
-      rerun::components::Color color(0, 255, 0); // green - free
-      rec.log(
-          "GridMap",
-          rerun::Points3D(free_position).with_radii(radii).with_colors(color));
     } else {
       occupied_position.push_back(
           rerun::Position3D(current_index(0), current_index(1), 0));
-      rerun::components::Color color(255, 0, 0); // red - obstacle
-      rec.log("GridMap", rerun::Points3D(occupied_position)
-                             .with_radii(radii)
-                             .with_colors(color));
     }
   }
+  // log once per map, not once per cell
+  rerun::components::Radius radii(0.5);
+  rec.log("GridMap/free", rerun::Points3D(free_position)
+                              .with_radii(radii)
+                              .with_colors(rerun::components::Color(0, 255, 0)));
+  rec.log("GridMap/occupied",
+          rerun::Points3D(occupied_position)
+              .with_radii(radii)
+              .with_colors(rerun::components::Color(255, 0, 0)));
 }
 
 ob::PathPtr get_path(nav::navContext *ctx, ob::ScopedState<> &start,
@@ -291,6 +290,9 @@ ob::PathPtr get_path(nav::navContext *ctx, ob::ScopedState<> &start,
   // set start and goal states in problem definition
   ctx->pdef->setStartAndGoalStates(start, goal);
 
+  // drop last plan, else old solution comes back
+  ctx->pdef->clearSolutionPaths();
+  ctx->planner->clear();
   ctx->planner->setProblemDefinition(ctx->pdef);
 
   ctx->planner->setup();

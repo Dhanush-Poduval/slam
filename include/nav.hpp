@@ -36,6 +36,7 @@ struct parameters {
   float min_filtering_points;
   float min_grid_points;
   float tts;
+  float clearance;
 };
 
 struct navContext {
